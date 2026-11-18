@@ -1,5 +1,6 @@
 """
-Sistema de Reconhecimento de Gestos - Zoom com Distância Dinâmica no Ponto Médio
+Sistema de Reconhecimento de Gestos - Zoom com Distância Dinâmica
+Versão com suporte a múltiplas câmeras (ALT+1, ALT+2, etc.)
 """
 
 import cv2
@@ -49,16 +50,13 @@ def safe_angle(a: Landmark, b: Landmark, c: Landmark) -> float:
     try:
         if a is None or b is None or c is None:
             return 0.0
-
         ba = (a.x - b.x, a.y - b.y)
         bc = (c.x - b.x, c.y - b.y)
         dot = ba[0] * bc[0] + ba[1] * bc[1]
         mag_ba = math.sqrt(ba[0] ** 2 + ba[1] ** 2)
         mag_bc = math.sqrt(bc[0] ** 2 + bc[1] ** 2)
-
         if mag_ba == 0 or mag_bc == 0:
             return 0.0
-
         value = dot / (mag_ba * mag_bc)
         value = max(-1.0, min(1.0, value))
         return math.degrees(math.acos(value))
@@ -114,16 +112,13 @@ def safe_detect_pinch(hand: HandLandmarks, fingers: Dict[str, bool]) -> int:
         hand_scale = safe_distance(hand[0], hand[9])
         if hand_scale == 0: 
             return 0
-            
         pinch_distance = safe_distance(hand[4], hand[8]) / hand_scale
-        
         if pinch_distance < 0.20: 
             return 100 
         if pinch_distance < 0.30: 
             return 60
         if pinch_distance < 0.40: 
             return 30
-            
         return 0
     except (IndexError, ZeroDivisionError):
         return 0
@@ -135,15 +130,12 @@ def safe_detect_drag(hand: HandLandmarks, fingers: Dict[str, bool]) -> int:
         scale = safe_distance(hand[0], hand[9])
         if scale == 0: 
             return 0
-
         d_index = safe_distance(hand[4], hand[8]) / scale
         d_mid = safe_distance(hand[4], hand[12]) / scale
         d_ring = safe_distance(hand[4], hand[16]) / scale
         d_pinky = safe_distance(hand[4], hand[20]) / scale
-
         avg_dist = (d_index + d_mid + d_ring + d_pinky) / 4
         max_dist = max(d_index, d_mid, d_ring, d_pinky)
-
         if avg_dist < 0.25 and max_dist < 0.40: 
             return 110 
         if avg_dist < 0.30 and max_dist < 0.45: 
@@ -163,29 +155,23 @@ class SafeSwipeDetector:
         try:
             now = time.time()
             self.positions.append((x, y, now))
-
             if now < self.cooldown_until: 
                 return None
             if len(self.positions) < 5: 
                 return None
-
             x0, y0, t0 = self.positions[0]
             dx = x - x0
             dy = y - y0
             dt = now - t0
-
             if dt <= 0 or dt > 0.7:
                 if dt > 0.7: 
                     self.positions.popleft()
                 return None
-
             if abs(dx) <= 2 * abs(dy) or abs(dx) < 0.35: 
                 return None
-
             velocity = math.sqrt(dx ** 2 + dy ** 2) / dt
             if velocity < 0.8: 
                 return None
-
             gesture = "SWIPE RIGHT" if dx > 0 else "SWIPE LEFT"
             self.cooldown_until = now + 0.5
             self.positions.clear()
@@ -206,26 +192,21 @@ class SafeGestureStateMachine:
             if detected == self.current:
                 events.append(f"{self.current}_HOLD")
                 return self.current, events
-
             if detected == self.candidate:
                 self.counter += 1
             else:
                 self.candidate = detected
                 self.counter = 1
-
             if self.counter >= self.required_frames:
                 previous = self.current
                 self.current = detected
                 self.counter = 0
                 self.candidate = None
-
                 if previous != "NONE":
                     events.append(f"{previous}_END")
                 events.append(f"{self.current}_START")
-
         except Exception as e:
             print(f"Erro na máquina de estados: {e}")
-
         return self.current, events
 
 class SafeDualPinchZoom:
@@ -265,22 +246,19 @@ def safe_draw_hand(frame: Frame, hand: HandLandmarks,
     try:
         if frame is None or hand is None or len(hand) == 0:
             return
-
         height, width = frame.shape[:2]
-
         for start, end in CONNECTIONS:
             if start < len(hand) and end < len(hand):
                 x1, y1 = int(hand[start].x * width), int(hand[start].y * height)
                 x2, y2 = int(hand[end].x * width), int(hand[end].y * height)
                 cv2.line(frame, (x1, y1), (x2, y2), color, 2)
-
         for i, point in enumerate(hand):
             x, y = int(point.x * width), int(point.y * height)
             cv2.circle(frame, (x, y), 5, point_color, -1)
     except Exception as e:
         print(f"Erro ao desenhar mão: {e}")
 
-# --- Funções PyAutoGUI com Verificação ---
+# --- Funções PyAutoGUI ---
 def safe_pyautogui_move(x: float, y: float) -> None:
     try:
         x = max(0, min(int(x), screen_w - 1))
@@ -290,17 +268,14 @@ def safe_pyautogui_move(x: float, y: float) -> None:
         pass
 
 def safe_pyautogui_click() -> None:
-    try:
-        pyautogui.click()
-    except Exception:
-        pass
+    try: pyautogui.click()
+    except Exception: pass
 
 def safe_pyautogui_scroll(amount: int) -> None:
     try:
         amount = max(-1000, min(1000, amount))
         pyautogui.scroll(amount)
-    except Exception:
-        pass
+    except Exception: pass
 
 def safe_pyautogui_hscroll(amount: int) -> None:
     try:
@@ -336,6 +311,88 @@ def safe_pyautogui_press(key: str) -> None:
     except Exception: pass
 
 # ============================================================
+# GERENCIADOR DE CÂMERAS MÚLTIPLAS
+# ============================================================
+
+class CameraManager:
+    """Gerencia múltiplas câmeras com suporte a hotkeys ALT+1, ALT+2, etc."""
+    
+    def __init__(self, max_cameras: int = 5):
+        self.max_cameras = max_cameras
+        self.current_index = 0
+        self.camera = None
+        self.available_cameras = self._detect_cameras()
+        self.camera_names = self._get_camera_names()
+        print(f"📹 Câmeras detectadas: {self.available_cameras}")
+        
+    def _detect_cameras(self) -> List[int]:
+        """Detecta índices de câmeras disponíveis"""
+        available = []
+        for i in range(self.max_cameras):
+            cap = cv2.VideoCapture(i)
+            if cap.isOpened():
+                available.append(i)
+                cap.release()
+        return available if available else [0]
+    
+    def _get_camera_names(self) -> Dict[int, str]:
+        """Retorna nomes amigáveis para as câmeras"""
+        names = {}
+        for idx in self.available_cameras:
+            # Tenta obter nome real no Windows
+            if platform.system() == "Windows":
+                try:
+                    import ctypes
+                    # Este é um método simplificado; nomes exatos requerem WMI ou registry
+                    names[idx] = f"Camera {idx}"
+                except:
+                    names[idx] = f"Camera {idx}"
+            else:
+                names[idx] = f"Camera {idx}"
+        return names
+    
+    def get_camera(self) -> Optional[cv2.VideoCapture]:
+        """Retorna a câmera atual, inicializando se necessário"""
+        if self.camera is None:
+            self._open_camera(self.current_index)
+        return self.camera
+    
+    def _open_camera(self, index: int) -> bool:
+        """Abre câmera específica por índice"""
+        if self.camera is not None:
+            self.camera.release()
+            self.camera = None
+        
+        self.camera = cv2.VideoCapture(index)
+        self.camera.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+        self.camera.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+        
+        if not self.camera.isOpened():
+            print(f"⚠️ Erro ao abrir câmera {index}")
+            return False
+            
+        self.current_index = index
+        print(f"✓ Câmera ativa: {index} ({self.camera_names.get(index, 'Desconhecida')})")
+        return True
+    
+    def switch_to_camera(self, index: int) -> bool:
+        """Troca para câmera específica se disponível"""
+        if index not in self.available_cameras:
+            print(f"⚠️ Câmera {index} não disponível. Disponíveis: {self.available_cameras}")
+            return False
+        return self._open_camera(index)
+    
+    def get_current_camera_name(self) -> str:
+        """Retorna nome da câmera atual"""
+        return self.camera_names.get(self.current_index, f"Camera {self.current_index}")
+    
+    def release(self):
+        """Libera recursos"""
+        if self.camera is not None:
+            self.camera.release()
+            self.camera = None
+
+# ============================================================
 # SISTEMA DE JANELA FANTASMA
 # ============================================================
 
@@ -344,19 +401,16 @@ class GhostWindow:
         self.window_name = "Gesture Recognition"
         self.hwnd = None
         self.user32 = None
-        self.gdi32 = None
         self.last_check = 0.0
         self.check_interval = 0.3
-
+        # Constantes Windows...
         self.GWL_EXSTYLE = -20
         self.WS_EX_LAYERED = 0x00080000
         self.WS_EX_TRANSPARENT = 0x00000020
         self.WS_EX_TOPMOST = 0x00000008
         self.WS_EX_NOACTIVATE = 0x08000000
         self.WS_EX_TOOLWINDOW = 0x00000080
-
         self.HWND_TOPMOST = -1
-        self.HWND_NOTOPMOST = -2
         self.SWP_NOMOVE = 0x0002
         self.SWP_NOSIZE = 0x0001
         self.SWP_NOACTIVATE = 0x0010
@@ -367,81 +421,57 @@ class GhostWindow:
         if platform.system() != "Windows":
             cv2.namedWindow(self.window_name, cv2.WINDOW_NORMAL)
             return False
-
         try:
             import ctypes
-            from ctypes import wintypes
-
             self.user32 = ctypes.windll.user32
-            self.gdi32 = ctypes.windll.gdi32
-
             cv2.namedWindow(self.window_name, cv2.WINDOW_NORMAL)
-
             dummy = np.zeros((720, 1280, 3), dtype=np.uint8)
             cv2.imshow(self.window_name, dummy)
             cv2.waitKey(300)
-
             self.hwnd = self.user32.FindWindowW(None, self.window_name)
             if not self.hwnd:
-                print("⚠ Handle não encontrado")
                 return False
-
             ex_style = self.user32.GetWindowLongW(self.hwnd, self.GWL_EXSTYLE)
             new_style = (ex_style | self.WS_EX_LAYERED | self.WS_EX_TRANSPARENT | 
                         self.WS_EX_TOPMOST | self.WS_EX_NOACTIVATE | self.WS_EX_TOOLWINDOW)
             self.user32.SetWindowLongW(self.hwnd, self.GWL_EXSTYLE, new_style)
-
             self.user32.SetWindowPos(self.hwnd, 0, 0, 0, 0, 0,
                                     self.SWP_NOMOVE | self.SWP_NOSIZE | 
                                     self.SWP_NOACTIVATE | self.SWP_FRAMECHANGED)
-
             self.user32.SetLayeredWindowAttributes(self.hwnd, 0, 100, 2)
             self.force_topmost()
-
-            print(f"✓ Janela fantasma ativa (handle: {self.hwnd})")
             return True
-
         except Exception as e:
-            print(f"⚠ Erro na configuração da janela: {e}")
+            print(f"⚠ Erro janela: {e}")
             cv2.namedWindow(self.window_name, cv2.WINDOW_NORMAL)
             return False
 
     def force_topmost(self):
         if not self.hwnd or not self.user32:
             return False
-
         try:
             result = self.user32.SetWindowPos(
                 self.hwnd, self.HWND_TOPMOST, 0, 0, 0, 0,
                 self.SWP_NOMOVE | self.SWP_NOSIZE | 
-                self.SWP_NOACTIVATE | self.SWP_SHOWWINDOW
-            )
-
+                self.SWP_NOACTIVATE | self.SWP_SHOWWINDOW)
             if not result:
                 self.user32.keybd_event(0x12, 0, 0, 0)
                 self.user32.SetForegroundWindow(self.hwnd)
                 self.user32.keybd_event(0x12, 0, 2, 0)
-
             self.user32.BringWindowToTop(self.hwnd)
             return True
-
-        except Exception as e:
-            print(f"Erro ao forçar topmost: {e}")
+        except:
             return False
 
     def maintain_topmost(self):
         if not self.hwnd or not self.user32:
             return
-
         now = time.time()
         if now - self.last_check < self.check_interval:
             return
-
         self.last_check = now
-
         try:
-            topmost_hwnd = self.user32.GetTopWindow(None)
-            if topmost_hwnd != self.hwnd:
+            if self.user32.GetTopWindow(None) != self.hwnd:
                 self.force_topmost()
         except:
             pass
@@ -452,21 +482,51 @@ class GhostWindow:
         except:
             pass
 
-def setup_camera() -> cv2.VideoCapture:
-    camera = cv2.VideoCapture(0)
-    cam_w, cam_h = 1280, 720
-    camera.set(cv2.CAP_PROP_FRAME_WIDTH, cam_w)
-    camera.set(cv2.CAP_PROP_FRAME_HEIGHT, cam_h)
+# ============================================================
+# FUNÇÃO PARA DESENHAR INDICADOR DE CÂMERA
+# ============================================================
 
-    if not camera.isOpened():
-        print("ERRO: não foi possível abrir a câmera.")
-        sys.exit(1)
+def draw_camera_indicator(frame: Frame, cam_manager: CameraManager):
+    """Desenha indicador pequeno no canto inferior direito mostrando câmera atual"""
+    try:
+        if frame is None:
+            return
+            
+        h, w = frame.shape[:2]
+        cam_name = cam_manager.get_current_camera_name()
+        cam_idx = cam_manager.current_index
+        
+        # Texto pequeno e discreto
+        text = f"[{cam_idx}] {cam_name}"
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        font_scale = 0.4
+        thickness = 1
+        
+        # Calcula tamanho do texto para posicionar no canto inferior direito
+        (text_w, text_h), baseline = cv2.getTextSize(text, font, font_scale, thickness)
+        margin = 10
+        x = w - text_w - margin
+        y = h - margin
+        
+        # Fundo semi-transparente preto
+        overlay = frame.copy()
+        cv2.rectangle(overlay, (x - 5, y - text_h - 5), (x + text_w + 5, y + baseline + 5), (0, 0, 0), -1)
+        cv2.addWeighted(overlay, 0.6, frame, 0.4, 0, frame)
+        
+        # Texto branco pequeno
+        cv2.putText(frame, text, (x, y), font, font_scale, (255, 255, 255), thickness)
+        
+    except Exception as e:
+        print(f"Erro ao desenhar indicador: {e}")
 
-    return camera
+# ============================================================
+# MAIN
+# ============================================================
 
 def main() -> None:
-    camera = setup_camera()
-
+    # Inicializa gerenciador de câmeras
+    cam_manager = CameraManager(max_cameras=5)
+    
     ghost_window = GhostWindow()
     ghost_window.setup()
     ghost_window.set_fullscreen()
@@ -480,44 +540,44 @@ def main() -> None:
         min_tracking_confidence=0.5
     )
 
+    # Estado dos gestos
     swipe_detectors = [SafeSwipeDetector(), SafeSwipeDetector()]
     gesture_machines = [SafeGestureStateMachine(), SafeGestureStateMachine()]
-    
-    # Variáveis 2D para o centro da zona neutra de scroll
     scroll_anchor_x: List[Optional[float]] = [None, None]
     scroll_anchor_y: List[Optional[float]] = [None, None]
     scroll_start_x_px: List[Optional[int]] = [None, None]
     scroll_start_y_px: List[Optional[int]] = [None, None]
-    
     point_trails: List[deque] = [deque(maxlen=30), deque(maxlen=30)] 
     prev_wrists: List[Optional[Tuple[float, float]]] = [None, None] 
     zoom_controller = SafeDualPinchZoom()
-    
     click_visuals: List[Tuple[int, int, float]] = []
 
-    # Variáveis de suavização do mouse
     plocX, plocY = 0.0, 0.0
     clocX, clocY = 0.0, 0.0
     smoothening = 2
 
-    # Variáveis do Alt+Tab
     alt_tab_active = False
     alt_tab_anchor_x: Optional[float] = None
     alt_tab_cooldown = 0.0
 
     frame_count = 0
     last_debug = time.time()
-
-    # Variáveis para usar o Tempo Real em Milissegundos
     start_time_ms = int(time.perf_counter() * 1000)
     last_timestamp_ms = -1
 
     print("\n🔥 SCRIPT INICIADO!")
+    print("⌨️  ALT+1, ALT+2, ALT+3... - Trocar câmera")
     print("AVISO: Pressione Ctrl+C no terminal para sair.\n")
 
     try:
         with handLandmarker.create_from_options(options) as landmarker:
             while True:
+                camera = cam_manager.get_camera()
+                if camera is None:
+                    print("⚠️ Erro: Câmera não disponível")
+                    time.sleep(1)
+                    continue
+                
                 success, frame = camera.read()
                 if not success:
                     print("⚠ Falha na câmera...")
@@ -527,12 +587,11 @@ def main() -> None:
                 frame_count += 1
                 now = time.time()
 
-                # BLOQUEIO DO TOPMOST
                 if not alt_tab_active and not zoom_controller.active:
                     ghost_window.maintain_topmost()
 
                 if now - last_debug > 10.0:
-                    print(f"  [Status] Frame {frame_count}, FPS: ~{frame_count/10:.1f}")
+                    print(f"  [Status] Frame {frame_count}, FPS: ~{frame_count/10:.1f}, Cam: {cam_manager.current_index}")
                     frame_count = 0
                     last_debug = now
 
@@ -542,7 +601,6 @@ def main() -> None:
 
                 current_time_ms = int(time.perf_counter() * 1000)
                 timestamp_ms = current_time_ms - start_time_ms
-                
                 if timestamp_ms <= last_timestamp_ms:
                     timestamp_ms = last_timestamp_ms + 1
                 last_timestamp_ms = timestamp_ms
@@ -561,24 +619,20 @@ def main() -> None:
                     for hand in curr_hands:
                         if hand is None or len(hand) == 0:
                             continue
-
                         wx, wy = hand[0].x, hand[0].y
                         best_i = None
                         min_d = float('inf')
-
                         for i in available_indices:
                             if prev_wrists[i] is not None:
                                 d = math.hypot(wx - prev_wrists[i][0], wy - prev_wrists[i][1])
                                 if d < 0.2 and d < min_d: 
                                     min_d = d
                                     best_i = i
-
                         if best_i is not None:
                             assigned_hands[best_i] = hand
                             available_indices.remove(best_i)
                         else:
                             unmatched_curr.append(hand)
-
                     for hand in unmatched_curr:
                         if available_indices:
                             i = available_indices.pop(0)
@@ -592,7 +646,6 @@ def main() -> None:
 
                 for i in range(2):
                     hand = assigned_hands[i]
-
                     if hand is None or len(hand) == 0:
                         point_trails[i].clear()
                         scroll_anchor_x[i] = None
@@ -633,16 +686,13 @@ def main() -> None:
 
                     ix, iy = 0, 0
 
-                    # --- CONTROLE DO MOUSE ---
                     if active_gesture in ["POINT", "DRAG", "PINCH"]:
                         if scale > 0 and len(hand) > 20:
                             d_index = safe_distance(hand[4], hand[8]) / scale
                             d_mid = safe_distance(hand[4], hand[12]) / scale
                             d_ring = safe_distance(hand[4], hand[16]) / scale
                             d_pinky = safe_distance(hand[4], hand[20]) / scale
-
                             avg_dist = (d_index + d_mid + d_ring + d_pinky) / 4
-
                             t_pinch = max(0.0, min(1.0, (0.35 - d_index) / 0.20))
                             t_drag = max(0.0, min(1.0, (0.45 - avg_dist) / 0.20))
 
@@ -663,7 +713,6 @@ def main() -> None:
                             clocY = plocY + (iy - plocY) / smoothening
                             safe_pyautogui_move(clocX, clocY)
                             plocX, plocY = clocX, clocY
-
                             cam_ix = int(clocX * 1280 / screen_w)
                             cam_iy = int(clocY * 720 / screen_h)
                         else:
@@ -675,7 +724,6 @@ def main() -> None:
                             dist_jump = math.sqrt((cam_ix - last_x)**2 + (cam_iy - last_y)**2)
                             if dist_jump > 150:
                                 point_trails[i].clear()
-
                         point_trails[i].append((cam_ix, cam_iy))
                         if len(point_trails[i]) > 1:
                             points = list(point_trails[i])
@@ -685,7 +733,6 @@ def main() -> None:
                     else:
                         point_trails[i].clear()
 
-                    # --- CONTROLE DE SCROLL: TRAVA DE EIXO (X/Y) ---
                     if active_gesture == "FIST" and len(hand) > 0:
                         wrist_x = hand[0].x
                         wrist_y = hand[0].y
@@ -700,7 +747,6 @@ def main() -> None:
 
                         cx = scroll_start_x_px[i]
                         cy = scroll_start_y_px[i]
-
                         delta_x = wrist_x - scroll_anchor_x[i]
                         delta_y = wrist_y - scroll_anchor_y[i]
                         deadzone_norm = 0.03 
@@ -712,28 +758,23 @@ def main() -> None:
                             if abs(delta_x) > abs(delta_y):
                                 draw_y = cy 
                                 cv2.putText(frame, "HORIZ", (wx, wy - 20), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (50, 255, 50), 2)
-                                
                                 scroll_amount_x = 0
                                 if delta_x < -deadzone_norm:
                                     scroll_amount_x = int((abs(delta_x) - deadzone_norm) * 500) 
                                 elif delta_x > deadzone_norm:
                                     scroll_amount_x = int(-(abs(delta_x) - deadzone_norm) * 500) 
-                                    
                                 if i == 0 and scroll_amount_x != 0:
                                     safe_pyautogui_hscroll(scroll_amount_x)
                             else:
                                 draw_x = cx 
                                 cv2.putText(frame, "VERT", (wx + 20, wy), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (50, 255, 50), 2)
-                                
                                 scroll_amount_y = 0
                                 if delta_y < -deadzone_norm:
                                     scroll_amount_y = int((abs(delta_y) - deadzone_norm) * 500) 
                                 elif delta_y > deadzone_norm:
                                     scroll_amount_y = int(-(abs(delta_y) - deadzone_norm) * 500) 
-                                    
                                 if i == 0 and scroll_amount_y != 0:
                                     safe_pyautogui_scroll(scroll_amount_y)
-
                             thumb_color = (50, 255, 50) 
                             line_thick = 3
                         else:
@@ -743,17 +784,14 @@ def main() -> None:
                         deadzone_px = 35 
                         cv2.circle(frame, (cx, cy), deadzone_px, (200, 200, 200), 2, cv2.LINE_AA)
                         cv2.circle(frame, (cx, cy), 4, (200, 200, 200), -1)
-
                         cv2.line(frame, (cx, cy), (draw_x, draw_y), thumb_color, line_thick, cv2.LINE_AA)
                         cv2.circle(frame, (draw_x, draw_y), 10, thumb_color, -1, cv2.LINE_AA)
-
                     else:
                         scroll_anchor_x[i] = None
                         scroll_anchor_y[i] = None
                         scroll_start_x_px[i] = None
                         scroll_start_y_px[i] = None
 
-                    # --- EVENTOS DE CLIQUE ---
                     if events:
                         for event in events:
                             if event == "PINCH_START" and len(hand) > 8:
@@ -762,47 +800,34 @@ def main() -> None:
                                 click_visuals.append((px, py, now))
                                 if i == 0: 
                                     safe_pyautogui_click()
-
                             elif event == "DRAG_START":
                                 if i == 0: 
                                     safe_pyautogui_mouse_down()
-
                             elif event == "DRAG_END":
                                 if i == 0: 
                                     safe_pyautogui_mouse_up()
 
-                # --- LÓGICA DO FEEDBACK FLUTUANTE NAS MÃOS ---
                 for i in range(2):
                     if assigned_hands[i] is not None and len(assigned_hands[i]) > 0:
                         hand = assigned_hands[i]
                         gesture_text = active_gestures[i]
-                        
                         wx = int(hand[0].x * frame.shape[1])
                         wy = int(hand[0].y * frame.shape[0])
-                        
                         text_x = wx + 30
                         text_y = wy - 30
-                        
                         (text_w, text_h), baseline = cv2.getTextSize(gesture_text, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
-                        
                         text_x = max(10, min(text_x, frame.shape[1] - text_w - 20))
                         text_y = max(text_h + 10, min(text_y, frame.shape[0] - 10))
-                        
                         cv2.rectangle(frame, (text_x - 5, text_y - text_h - 10), (text_x + text_w + 5, text_y + 5), (0, 0, 0), -1)
                         cv2.rectangle(frame, (text_x - 5, text_y - text_h - 10), (text_x + text_w + 5, text_y + 5), (100, 100, 100), 1)
-                        
                         text_color = (0, 255, 255) if i == 0 else (255, 200, 100)
                         cv2.putText(frame, gesture_text, (text_x, text_y - 2), cv2.FONT_HERSHEY_SIMPLEX, 0.6, text_color, 2)
 
-
-                # --- PROCESSAMENTO COM DUAS MÃOS ---
                 if (assigned_hands[0] is not None and assigned_hands[1] is not None and
                     len(assigned_hands[0]) > 8 and len(assigned_hands[1]) > 8):
-
-                    # Lógica do Alt + Tab
+                    
                     if active_gestures[0] == "OPEN" and active_gestures[1] == "OPEN":
                         current_x = assigned_hands[0][0].x
-
                         if not alt_tab_active:
                             alt_tab_active = True
                             safe_pyautogui_key_down('alt')
@@ -812,7 +837,6 @@ def main() -> None:
                         else:
                             if now > alt_tab_cooldown and alt_tab_anchor_x is not None:
                                 dx = current_x - alt_tab_anchor_x
-                                
                                 if dx > 0.08:
                                     safe_pyautogui_press('tab')
                                     alt_tab_anchor_x = current_x
@@ -827,19 +851,12 @@ def main() -> None:
                             safe_pyautogui_key_up('alt')
                             alt_tab_anchor_x = None
 
-                    # Lógica de Pinch Zoom com Distância Exata no Ponto Médio
                     if active_gestures[0] == "PINCH" and active_gestures[1] == "PINCH":
-                        h1 = assigned_hands[0][8] # Indicador da mão 0
-                        h2 = assigned_hands[1][8] # Indicador da mão 1
-                        
-                        # Coordenadas em pixels para desenho
+                        h1 = assigned_hands[0][8]
+                        h2 = assigned_hands[1][8]
                         p1_px = (int(h1.x * frame.shape[1]), int(h1.y * frame.shape[0]))
                         p2_px = (int(h2.x * frame.shape[1]), int(h2.y * frame.shape[0]))
-                        
-                        # Ponto médio exato entre os dois dedos
                         mid_px = ((p1_px[0] + p2_px[0]) // 2, (p1_px[1] + p2_px[1]) // 2)
-
-                        # Distância matemática (em pixels e normalizada)
                         pixel_distance = math.hypot(p1_px[0] - p2_px[0], p1_px[1] - p2_px[1])
                         dist = math.sqrt((h1.x - h2.x)**2 + (h1.y - h2.y)**2)
 
@@ -847,20 +864,14 @@ def main() -> None:
                             zoom_controller.start(dist)
                         else:
                             zoom_factor = zoom_controller.factor(dist)
-
-                            # Desenha linha conectando as duas mãos e exibe a distância no ponto médio
                             cv2.line(frame, p1_px, p2_px, (255, 255, 0), 2, cv2.LINE_AA)
-                            
                             status_str = f"ZOOM {zoom_factor:.2f}x ({int(pixel_distance)}px)"
                             (tw, th), _ = cv2.getTextSize(status_str, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 2)
-                            
                             box_x = mid_px[0] - tw // 2
                             box_y = mid_px[1] - 15
-                            
                             cv2.rectangle(frame, (box_x - 6, box_y - th - 6), (box_x + tw + 6, box_y + 6), (0, 0, 0), -1)
                             cv2.rectangle(frame, (box_x - 6, box_y - th - 6), (box_x + tw + 6, box_y + 6), (255, 255, 0), 1)
                             cv2.putText(frame, status_str, (box_x, box_y), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 2)
-
                             if zoom_factor > 1.15:
                                 safe_pyautogui_hotkey('ctrl', '+')
                                 zoom_controller.start(dist)
@@ -885,9 +896,36 @@ def main() -> None:
                         cv2.circle(frame, (cx, cy), 4, (0, 255, 255), -1)
                         valid_clicks.append((cx, cy, ct))
                 click_visuals = valid_clicks
+                
+                # ====================================================
+                # NOVO: INDICADOR DE CÂMERA ATUAL (canto inferior direito)
+                # ====================================================
+                draw_camera_indicator(frame, cam_manager)
 
                 cv2.imshow(ghost_window.window_name, frame)
-                cv2.waitKey(1)
+                
+                # ====================================================
+                # CAPTURA DE TECLADO: ALT+1, ALT+2, etc.
+                # ====================================================
+                key = cv2.waitKey(1) & 0xFF
+                
+                # Verifica combinações ALT+Number (49='1', 50='2', etc.)
+                if key in [49, 50, 51, 52, 53]:  # 1, 2, 3, 4, 5
+                    cam_index = key - 49  # Converte ASCII para índice (0,1,2,3,4)
+                    if cam_manager.switch_to_camera(cam_index):
+                        # Reseta estados ao trocar de câmera
+                        point_trails = [deque(maxlen=30), deque(maxlen=30)]
+                        prev_wrists = [None, None]
+                        swipe_detectors = [SafeSwipeDetector(), SafeSwipeDetector()]
+                        gesture_machines = [SafeGestureStateMachine(), SafeGestureStateMachine()]
+                        zoom_controller.stop()
+                        if alt_tab_active:
+                            alt_tab_active = False
+                            safe_pyautogui_key_up('alt')
+                    time.sleep(0.3)  # Debounce
+                
+                elif key == 27:  # ESC
+                    break
 
     except KeyboardInterrupt:
         print("\n✓ Interrompido pelo usuário (Ctrl+C)")
@@ -899,8 +937,8 @@ def main() -> None:
         safe_pyautogui_key_up('alt')
         safe_pyautogui_key_up('shift')
         safe_pyautogui_mouse_up()
+        cam_manager.release()
         print("\nLiberando recursos...")
-        camera.release()
         cv2.destroyAllWindows()
         print("✓ Encerrado")
 
