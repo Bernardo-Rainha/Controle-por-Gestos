@@ -1,18 +1,16 @@
 # -*- coding: utf-8 -*-
 """
-Sistema de Reconhecimento de Gestos - Versao "Produto" (v2.1 - Baixa Latencia & Histerese)
-------------------------------------------------------------------------------------------
-Melhorias aplicadas:
-1.  Captura em baixa latencia (CAP_DSHOW no Windows + BUFFERSIZE=1) e inferencia em 640x360.
-2.  Classificacao de gestos com histerese (limiares distintos para entrar e sair) e prioridade
-    explicita para PINCH sobre POINT, eliminando conflitos e "mal contato".
-3.  Deteccao de dedos hibrida (razao de distancia punho-ponta/PIP + angulos tolerantes ao eixo Z).
-4.  Maquina de estados temporal assincrona (entrada rapida ~45ms, tolerancia a falhas ~140ms)
-    com janela de graca para oclusao breve da mao.
-5.  Protecao contra disparo acidental de Swipe durante PINCH ou DRAG.
-6.  Icone na bandeja do sistema (pystray), hot-reload do config.json e atexit crash-safe.
+Sistema de Reconhecimento de Gestos - Versao "Produto" (v2.5 - Calibracao Limpa & Anti-Flicker)
+-----------------------------------------------------------------------------------------------
+Novidades desta versao:
+1.  Tela de pre-marcacao das bordas limpa (sem painel gigante obstruindo a area superior),
+    mantendo apenas controles compactos na borda inferior.
+2.  Filtro One Euro (1€ Filter) adaptativo nos 21 landmarks de cada mao.
+3.  Escala de mao invariante a inclinacao + histerese individual por dedo + maquina anti-flicker.
+4.  Pre-marcacao interativa das bordas (ROI) proporcional a tela + atalhos globais Alt+...
+5.  Captura em baixa latencia (CAP_DSHOW + BUFFERSIZE=1) e inferencia em 640x360.
 
-Requer: pip install opencv-python mediapipe pyautogui pystray pillow
+Requer: pip install opencv-python mediapipe pyautogui
 """
 
 import cv2
@@ -23,8 +21,6 @@ import json
 import os
 import subprocess
 import atexit
-import threading
-import queue
 import platform
 from collections import deque
 from typing import List, Dict, Optional, Tuple, Any
@@ -39,6 +35,7 @@ pyautogui.PAUSE = 0
 pyautogui.FAILSAFE = False
 
 screen_w, screen_h = pyautogui.size()
+SCREEN_ASPECT = screen_w / max(float(screen_h), 1.0)
 
 # ============================================================
 # CONFIGURAÇÃO PERSISTENTE E HOT-RELOAD
@@ -48,11 +45,15 @@ CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.j
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "camera": 0,
-    "smoothening": 2.2,
-    "cursor_speed": 1.15,
+    "smoothening": 2.0,
+    "cursor_speed": 1.0,
     "scroll_speed": 500,
     "dwell_click": 0.04,
     "dwell_drag": 0.35,
+    "roi_x1": 0.20,
+    "roi_y1": 0.15,
+    "roi_x2": 0.80,
+    "roi_y2": 0.85,
 }
 
 
@@ -75,6 +76,15 @@ def _sanitize_config(raw: Dict[str, Any], base: Dict[str, Any]) -> Dict[str, Any
     cfg["scroll_speed"] = max(1, int(cfg["scroll_speed"]))
     cfg["dwell_click"] = max(0.0, float(cfg["dwell_click"]))
     cfg["dwell_drag"] = max(0.01, float(cfg["dwell_drag"]))
+
+    x1 = max(0.0, min(0.90, float(cfg["roi_x1"])))
+    y1 = max(0.0, min(0.90, float(cfg["roi_y1"])))
+    x2 = max(x1 + 0.10, min(1.0, float(cfg["roi_x2"])))
+    y2 = max(y1 + 0.10, min(1.0, float(cfg["roi_y2"])))
+    cfg["roi_x1"] = round(x1, 4)
+    cfg["roi_y1"] = round(y1, 4)
+    cfg["roi_x2"] = round(x2, 4)
+    cfg["roi_y2"] = round(y2, 4)
     return cfg
 
 
@@ -97,6 +107,20 @@ def save_config(cfg: Dict[str, Any]) -> None:
             json.dump(cfg, f, indent=2, ensure_ascii=False)
     except Exception as e:
         print(f"⚠️ Erro ao salvar config.json: {e}")
+
+
+def open_config_file() -> None:
+    try:
+        if not os.path.exists(CONFIG_PATH):
+            save_config(CONFIG)
+        if platform.system() == "Windows":
+            os.startfile(CONFIG_PATH)
+        elif platform.system() == "Darwin":
+            subprocess.Popen(["open", CONFIG_PATH])
+        else:
+            subprocess.Popen(["xdg-open", CONFIG_PATH])
+    except Exception as e:
+        print(f"⚠️ Erro ao abrir config.json: {e}")
 
 
 CONFIG = load_config()
@@ -151,6 +175,57 @@ class ConfigWatcher:
 
 
 # ============================================================
+# ATALHOS GLOBAIS (FUNCIONAM MESMO COM A JANELA FANTASMA)
+# ============================================================
+
+class GlobalHotkeyPoller:
+    def __init__(self):
+        self.user32 = None
+        self.prev_pressed: Dict[int, bool] = {}
+        if platform.system() == "Windows":
+            try:
+                import ctypes
+                self.user32 = ctypes.windll.user32
+            except Exception:
+                self.user32 = None
+
+    def _is_down(self, vk: int) -> bool:
+        if not self.user32:
+            return False
+        return bool(self.user32.GetAsyncKeyState(vk) & 0x8000)
+
+    def _just_pressed(self, vk: int) -> bool:
+        down = self._is_down(vk)
+        was_down = self.prev_pressed.get(vk, False)
+        self.prev_pressed[vk] = down
+        return down and not was_down
+
+    def poll(self) -> Optional[str]:
+        if not self.user32:
+            return None
+
+        alt_down = self._is_down(0x12)  # VK_MENU (Alt)
+        esc_edge = self._just_pressed(0x1B)
+        c_edge = self._just_pressed(0x43)
+        o_edge = self._just_pressed(0x4F)
+        cam_edges = {idx: self._just_pressed(0x31 + idx) for idx in range(5)}
+
+        if not alt_down:
+            return None
+
+        if esc_edge:
+            return "QUIT"
+        if c_edge:
+            return "RECALIBRATE"
+        if o_edge:
+            return "OPEN_CONFIG"
+        for idx, triggered in cam_edges.items():
+            if triggered:
+                return f"CAM_{idx}"
+        return None
+
+
+# ============================================================
 # SEGURANÇA: nunca deixar teclas/botão presos (crash-safe)
 # ============================================================
 
@@ -185,8 +260,90 @@ Landmark = Any
 HandLandmarks = List[Landmark]
 Frame = np.ndarray
 
+
 # ============================================================
-# FUNÇÕES DE GEOMETRIA / GESTOS COM HISTERESE
+# FILTRO ONE EURO (1€ FILTER) PARA ESTABILIZAR LANDMARKS SEM ATRASO
+# ============================================================
+
+class _Point2D:
+    __slots__ = ("x", "y")
+
+    def __init__(self, x: float, y: float):
+        self.x = x
+        self.y = y
+
+
+class OneEuroScalar:
+    def __init__(self, min_cutoff: float = 1.35, beta: float = 0.045, d_cutoff: float = 1.0):
+        self.min_cutoff = min_cutoff
+        self.beta = beta
+        self.d_cutoff = d_cutoff
+        self.x_prev: Optional[float] = None
+        self.dx_prev: float = 0.0
+        self.t_prev: Optional[float] = None
+
+    @staticmethod
+    def _alpha(cutoff: float, dt: float) -> float:
+        tau = 1.0 / (2.0 * math.pi * cutoff)
+        return 1.0 / (1.0 + tau / dt)
+
+    def reset(self) -> None:
+        self.x_prev = None
+        self.dx_prev = 0.0
+        self.t_prev = None
+
+    def filter(self, x: float, t: float) -> float:
+        if self.t_prev is None or self.x_prev is None:
+            self.x_prev = x
+            self.dx_prev = 0.0
+            self.t_prev = t
+            return x
+
+        dt = t - self.t_prev
+        if dt <= 1e-6:
+            return self.x_prev
+        if dt > 0.25:
+            self.x_prev = x
+            self.dx_prev = 0.0
+            self.t_prev = t
+            return x
+
+        a_d = self._alpha(self.d_cutoff, dt)
+        dx = (x - self.x_prev) / dt
+        dx_hat = a_d * dx + (1.0 - a_d) * self.dx_prev
+
+        cutoff = self.min_cutoff + self.beta * abs(dx_hat)
+        a = self._alpha(cutoff, dt)
+        x_hat = a * x + (1.0 - a) * self.x_prev
+
+        self.x_prev = x_hat
+        self.dx_prev = dx_hat
+        self.t_prev = t
+        return x_hat
+
+
+class LandmarkOneEuroFilter:
+    def __init__(self, min_cutoff: float = 1.35, beta: float = 0.045):
+        self.fx = [OneEuroScalar(min_cutoff=min_cutoff, beta=beta) for _ in range(21)]
+        self.fy = [OneEuroScalar(min_cutoff=min_cutoff, beta=beta) for _ in range(21)]
+
+    def reset(self) -> None:
+        for i in range(21):
+            self.fx[i].reset()
+            self.fy[i].reset()
+
+    def apply(self, hand: HandLandmarks, now: float) -> List[_Point2D]:
+        out: List[_Point2D] = []
+        n = min(len(hand), 21)
+        for i in range(n):
+            sx = self.fx[i].filter(float(hand[i].x), now)
+            sy = self.fy[i].filter(float(hand[i].y), now)
+            out.append(_Point2D(sx, sy))
+        return out
+
+
+# ============================================================
+# FUNÇÕES DE GEOMETRIA / GESTOS COM HISTERESE DUPLA
 # ============================================================
 
 def safe_distance(a: Landmark, b: Landmark) -> float:
@@ -215,11 +372,14 @@ def safe_angle(a: Landmark, b: Landmark, c: Landmark) -> float:
         return 0.0
 
 
-def safe_finger_extended(hand: HandLandmarks, mcp: int, pip: int, dip: int, tip: int) -> bool:
-    """
-    Combina razão radial (distância punho->ponta vs punho->PIP) com ângulos das falanges
-    para evitar falsos negativos quando a mão inclina no eixo Z da webcam.
-    """
+def finger_extended_hysteresis(
+    hand: HandLandmarks,
+    mcp: int,
+    pip: int,
+    dip: int,
+    tip: int,
+    was_extended: bool
+) -> bool:
     try:
         if len(hand) <= tip:
             return False
@@ -228,18 +388,33 @@ def safe_finger_extended(hand: HandLandmarks, mcp: int, pip: int, dip: int, tip:
         dist_pip = safe_distance(wrist, hand[pip])
         pip_angle = safe_angle(hand[mcp], hand[pip], hand[dip])
         dip_angle = safe_angle(hand[pip], hand[dip], hand[tip])
-        return (dist_tip > dist_pip * 1.12) and (pip_angle > 138.0 and dip_angle > 135.0)
+
+        if was_extended:
+            return (dist_tip > dist_pip * 1.03) and (pip_angle > 122.0 and dip_angle > 120.0)
+        else:
+            return (dist_tip > dist_pip * 1.13) and (pip_angle > 142.0 and dip_angle > 138.0)
     except (IndexError, TypeError):
         return False
 
 
-def safe_get_fingers(hand: HandLandmarks) -> Dict[str, bool]:
+def update_fingers_with_hysteresis(
+    hand: HandLandmarks,
+    prev_fingers: Dict[str, bool]
+) -> Dict[str, bool]:
     return {
-        "index": safe_finger_extended(hand, 5, 6, 7, 8),
-        "middle": safe_finger_extended(hand, 9, 10, 11, 12),
-        "ring": safe_finger_extended(hand, 13, 14, 15, 16),
-        "pinky": safe_finger_extended(hand, 17, 18, 19, 20),
+        "index": finger_extended_hysteresis(hand, 5, 6, 7, 8, prev_fingers.get("index", False)),
+        "middle": finger_extended_hysteresis(hand, 9, 10, 11, 12, prev_fingers.get("middle", False)),
+        "ring": finger_extended_hysteresis(hand, 13, 14, 15, 16, prev_fingers.get("ring", False)),
+        "pinky": finger_extended_hysteresis(hand, 17, 18, 19, 20, prev_fingers.get("pinky", False)),
     }
+
+
+def get_perspective_safe_hand_scale(hand: HandLandmarks) -> float:
+    if len(hand) <= 17:
+        return 0.0
+    palm_len = safe_distance(hand[0], hand[9])
+    palm_wid = safe_distance(hand[5], hand[17]) * 1.35
+    return max(palm_len, palm_wid)
 
 
 def classify_gesture_with_hysteresis(
@@ -247,41 +422,37 @@ def classify_gesture_with_hysteresis(
     fingers: Dict[str, bool],
     current_state: str
 ) -> str:
-    """
-    Classifica o gesto atual usando histerese (mais fácil manter do que iniciar)
-    e prioridade explícita para PINCH sobre POINT.
-    """
-    if len(hand) <= 9:
+    if len(hand) <= 17:
         return "UNKNOWN"
 
-    hand_scale = safe_distance(hand[0], hand[9])
+    hand_scale = get_perspective_safe_hand_scale(hand)
     if hand_scale <= 1e-6:
         return "UNKNOWN"
 
     pinch_ratio = safe_distance(hand[4], hand[8]) / hand_scale
 
-    # 1. PINCH tem prioridade máxima: entra < 0.23, só solta > 0.31
-    pinch_threshold = 0.31 if current_state == "PINCH" else 0.23
+    # 1. PINCH com histerese larga
+    pinch_threshold = 0.31 if current_state == "PINCH" else 0.22
     if pinch_ratio < pinch_threshold:
         return "PINCH"
 
     ext_count = sum(1 for is_ext in fingers.values() if is_ext)
 
-    # 2. FIST (punho fechado): entra com 0 dedos esticados, tolera até 1 oscilando para manter
+    # 2. FIST (punho fechado)
     if current_state == "FIST":
-        if ext_count <= 1 and pinch_ratio > 0.25:
+        if ext_count <= 1 and pinch_ratio > 0.26:
             return "FIST"
-    elif ext_count == 0:
+    elif ext_count == 0 and pinch_ratio > 0.24:
         return "FIST"
 
-    # 3. OPEN (mão aberta): entra com 4 dedos esticados, tolera 3 para manter
+    # 3. OPEN (mão aberta)
     if current_state == "OPEN":
         if ext_count >= 3:
             return "OPEN"
     elif ext_count == 4:
         return "OPEN"
 
-    # 4. POINT (apontar): indicador esticado e demais recolhidos
+    # 4. POINT (apontar)
     if fingers["index"] and not fingers["middle"] and not fingers["ring"]:
         if current_state == "POINT" or not fingers["pinky"]:
             return "POINT"
@@ -290,7 +461,7 @@ def classify_gesture_with_hysteresis(
 
 
 # ============================================================
-# DETECTORES E MÁQUINA DE ESTADOS
+# DETECTORES E MÁQUINA DE ESTADOS ANTI-FLICKER
 # ============================================================
 
 class SafeSwipeDetector:
@@ -316,7 +487,7 @@ class SafeSwipeDetector:
             if abs(dx) <= 2.0 * abs(dy) or abs(dx) < 0.35:
                 return None
             velocity = math.hypot(dx, dy) / dt
-            if velocity < 0.8:
+            if velocity < 0.85:
                 return None
             gesture = "SWIPE RIGHT" if dx > 0 else "SWIPE LEFT"
             self.cooldown_until = now + 0.5
@@ -331,33 +502,27 @@ class SafeSwipeDetector:
 
 
 class SafeGestureStateMachine:
-    """
-    Debounce temporal assimétrico:
-    - enter_ms (~45ms): resposta rápida ao iniciar um gesto.
-    - exit_ms (~140ms): ignora ruídos breves sem derrubar o gesto ativo.
-    """
-
-    def __init__(self, enter_ms: float = 45.0, exit_ms: float = 140.0):
+    def __init__(self, enter_ms: float = 50.0, switch_ms: float = 110.0, unknown_hold_ms: float = 220.0):
         self.current: str = "NONE"
         self.candidate: Optional[str] = None
         self.candidate_since: Optional[float] = None
-        self.last_valid_seen: float = 0.0
+        self.last_confirmed_time: float = 0.0
         self.enter_sec: float = enter_ms / 1000.0
-        self.exit_sec: float = exit_ms / 1000.0
+        self.switch_sec: float = switch_ms / 1000.0
+        self.unknown_hold_sec: float = unknown_hold_ms / 1000.0
 
     def update(self, detected: str, now: float) -> Tuple[str, List[str]]:
         events: List[str] = []
         try:
             if detected == self.current:
-                self.last_valid_seen = now
+                self.last_confirmed_time = now
                 self.candidate = None
                 self.candidate_since = None
                 events.append(f"{self.current}_HOLD")
                 return self.current, events
 
-            # Mantém o gesto atual durante falhas transitórias ("UNKNOWN") dentro da janela exit_sec
-            if detected == "UNKNOWN" and self.current != "NONE":
-                if (now - self.last_valid_seen) < self.exit_sec:
+            if detected == "UNKNOWN" and self.current not in ("NONE", "UNKNOWN"):
+                if (now - self.last_confirmed_time) < self.unknown_hold_sec:
                     events.append(f"{self.current}_HOLD")
                     return self.current, events
 
@@ -366,16 +531,23 @@ class SafeGestureStateMachine:
                 self.candidate_since = now
                 return self.current, events
 
-            required = self.exit_sec if self.current != "NONE" else self.enter_sec
+            if self.current in ("NONE", "UNKNOWN"):
+                required = self.enter_sec
+            elif detected == "UNKNOWN":
+                required = self.unknown_hold_sec
+            else:
+                required = self.switch_sec
+
             if self.candidate_since is not None and (now - self.candidate_since) >= required:
                 previous = self.current
                 self.current = detected
-                self.last_valid_seen = now
+                self.last_confirmed_time = now
                 self.candidate = None
                 self.candidate_since = None
-                if previous != "NONE":
+                if previous not in ("NONE", "UNKNOWN"):
                     events.append(f"{previous}_END")
-                events.append(f"{self.current}_START")
+                if self.current not in ("NONE", "UNKNOWN"):
+                    events.append(f"{self.current}_START")
         except Exception as e:
             print(f"Erro na máquina de estados: {e}")
         return self.current, events
@@ -384,14 +556,10 @@ class SafeGestureStateMachine:
         self.current = "NONE"
         self.candidate = None
         self.candidate_since = None
-        self.last_valid_seen = 0.0
+        self.last_confirmed_time = 0.0
 
 
 class PinchActionController:
-    """
-    Pinch curto = click, pinch prolongado = drag.
-    """
-
     def __init__(self):
         self.pinch_since: Optional[float] = None
         self.clicked: bool = False
@@ -450,7 +618,225 @@ class SafeDualPinchZoom:
 
 
 # ============================================================
-# DESENHO DA MÃO
+# CALIBRAÇÃO INTERATIVA DE BORDAS PROPORCIONAIS (HUD LIMPO)
+# ============================================================
+
+class BorderCalibrator:
+    """
+    Interface limpa para pré-marcar o retângulo proporcional à tela:
+    - Sem painel superior bloqueando a visão.
+    - Apenas o retângulo demarcado e 3 botões discretos na base da janela.
+    """
+
+    def __init__(self):
+        self.x1: float = CONFIG["roi_x1"]
+        self.y1: float = CONFIG["roi_y1"]
+        self.x2: float = CONFIG["roi_x2"]
+        self.y2: float = CONFIG["roi_y2"]
+        self.lock_aspect: bool = True
+
+        self.dragging: bool = False
+        self.drag_start_px: Optional[Tuple[int, int]] = None
+        self.frame_size: Tuple[int, int] = (1280, 720)
+        self.confirm_btn_rect: Tuple[int, int, int, int] = (0, 0, 0, 0)
+        self.reset_btn_rect: Tuple[int, int, int, int] = (0, 0, 0, 0)
+        self.prop_btn_rect: Tuple[int, int, int, int] = (0, 0, 0, 0)
+        self.confirmed: bool = False
+
+        self.hand_step: int = 0
+        self.hand_pinch_since: Optional[float] = None
+        self.hand_p1: Optional[Tuple[float, float]] = None
+
+    def sync_from_config(self) -> None:
+        self.x1 = CONFIG["roi_x1"]
+        self.y1 = CONFIG["roi_y1"]
+        self.x2 = CONFIG["roi_x2"]
+        self.y2 = CONFIG["roi_y2"]
+        self.confirmed = False
+        self.dragging = False
+        self.hand_step = 0
+        self.hand_pinch_since = None
+        self.hand_p1 = None
+
+    def reset_default_proportional(self) -> None:
+        fw, fh = self.frame_size
+        box_w = fw * 0.56
+        box_h = box_w / SCREEN_ASPECT
+        if box_h > fh * 0.80:
+            box_h = fh * 0.80
+            box_w = box_h * SCREEN_ASPECT
+        cx, cy = fw * 0.5, fh * 0.5
+        self.x1 = max(0.02, (cx - box_w * 0.5) / fw)
+        self.y1 = max(0.02, (cy - box_h * 0.5) / fh)
+        self.x2 = min(0.98, (cx + box_w * 0.5) / fw)
+        self.y2 = min(0.98, (cy + box_h * 0.5) / fh)
+        self.hand_step = 0
+        self.hand_pinch_since = None
+        self.hand_p1 = None
+
+    def _apply_box_from_pixels(self, sx: int, sy: int, ex: int, ey: int) -> None:
+        fw, fh = self.frame_size
+        sx = max(0, min(fw - 1, sx))
+        sy = max(0, min(fh - 1, sy))
+        ex = max(0, min(fw - 1, ex))
+        ey = max(0, min(fh - 1, ey))
+
+        dx = ex - sx
+        dy = ey - sy
+        if abs(dx) < 25 and abs(dy) < 25:
+            return
+
+        sign_x = 1 if dx >= 0 else -1
+        sign_y = 1 if dy >= 0 else -1
+        w_px = abs(dx)
+        h_px = abs(dy)
+
+        if self.lock_aspect:
+            h_px = w_px / SCREEN_ASPECT
+            max_h = (fh - sy) if sign_y > 0 else sy
+            if h_px > max_h and max_h > 20:
+                h_px = max_h
+                w_px = h_px * SCREEN_ASPECT
+
+        end_x = max(0, min(fw, sx + sign_x * w_px))
+        end_y = max(0, min(fh, sy + sign_y * h_px))
+
+        nx1, nx2 = sorted([sx / fw, end_x / fw])
+        ny1, ny2 = sorted([sy / fh, end_y / fh])
+
+        if (nx2 - nx1) >= 0.10 and (ny2 - ny1) >= 0.10:
+            self.x1, self.y1, self.x2, self.y2 = nx1, ny1, nx2, ny2
+
+    @staticmethod
+    def _in_rect(x: int, y: int, rect: Tuple[int, int, int, int]) -> bool:
+        return rect[0] <= x <= rect[2] and rect[1] <= y <= rect[3]
+
+    def on_mouse(self, event: int, x: int, y: int, flags: int, param: Any) -> None:
+        if event == cv2.EVENT_LBUTTONDOWN:
+            if self._in_rect(x, y, self.confirm_btn_rect):
+                self.confirmed = True
+                return
+            if self._in_rect(x, y, self.reset_btn_rect):
+                self.reset_default_proportional()
+                return
+            if self._in_rect(x, y, self.prop_btn_rect):
+                self.lock_aspect = not self.lock_aspect
+                return
+
+            self.dragging = True
+            self.drag_start_px = (x, y)
+
+        elif event == cv2.EVENT_MOUSEMOVE and self.dragging and self.drag_start_px is not None:
+            self._apply_box_from_pixels(self.drag_start_px[0], self.drag_start_px[1], x, y)
+
+        elif event == cv2.EVENT_LBUTTONUP and self.dragging:
+            if self.drag_start_px is not None:
+                self._apply_box_from_pixels(self.drag_start_px[0], self.drag_start_px[1], x, y)
+            self.dragging = False
+            self.drag_start_px = None
+
+    def update_hand_calibration(self, hand: Optional[HandLandmarks], now: float) -> float:
+        if self.dragging or hand is None or len(hand) <= 17:
+            self.hand_pinch_since = None
+            return 0.0
+
+        hand_scale = get_perspective_safe_hand_scale(hand)
+        if hand_scale <= 1e-6:
+            self.hand_pinch_since = None
+            return 0.0
+
+        pinch_ratio = safe_distance(hand[4], hand[8]) / hand_scale
+        pinch_limit = 0.30 if self.hand_pinch_since is not None else 0.22
+        if pinch_ratio >= pinch_limit:
+            self.hand_pinch_since = None
+            return 0.0
+
+        if self.hand_pinch_since is None:
+            self.hand_pinch_since = now
+            return 0.0
+
+        hold_required = 0.65
+        progress = min((now - self.hand_pinch_since) / hold_required, 1.0)
+        if progress >= 1.0:
+            px = (hand[4].x + hand[8].x) * 0.5
+            py = (hand[4].y + hand[8].y) * 0.5
+            fw, fh = self.frame_size
+            if self.hand_step == 0:
+                self.hand_p1 = (px, py)
+                self.hand_step = 1
+            else:
+                if self.hand_p1 is not None:
+                    self._apply_box_from_pixels(
+                        int(self.hand_p1[0] * fw), int(self.hand_p1[1] * fh),
+                        int(px * fw), int(py * fh)
+                    )
+                self.hand_step = 0
+                self.hand_p1 = None
+            self.hand_pinch_since = None
+        return progress
+
+    def draw(self, frame: Frame) -> None:
+        fh, fw = frame.shape[:2]
+        self.frame_size = (fw, fh)
+
+        rx1, ry1 = int(self.x1 * fw), int(self.y1 * fh)
+        rx2, ry2 = int(self.x2 * fw), int(self.y2 * fh)
+
+        # Escurecimento sutil fora da área demarcada sem cobrir os controles
+        overlay = frame.copy()
+        cv2.rectangle(overlay, (0, 0), (fw, fh), (10, 10, 15), -1)
+        cv2.addWeighted(overlay, 0.40, frame, 0.60, 0, frame)
+
+        if rx2 > rx1 and ry2 > ry1:
+            cv2.rectangle(frame, (rx1, ry1), (rx2, ry2), (0, 255, 180), 2, cv2.LINE_AA)
+
+            for step in (1, 2):
+                gx = rx1 + (rx2 - rx1) * step // 3
+                gy = ry1 + (ry2 - ry1) * step // 3
+                cv2.line(frame, (gx, ry1), (gx, ry2), (0, 180, 130), 1, cv2.LINE_AA)
+                cv2.line(frame, (rx1, gy), (rx2, gy), (0, 180, 130), 1, cv2.LINE_AA)
+
+            for cx, cy in ((rx1, ry1), (rx2, ry1), (rx1, ry2), (rx2, ry2)):
+                cv2.circle(frame, (cx, cy), 6, (0, 255, 255), -1, cv2.LINE_AA)
+
+        if self.hand_step == 1 and self.hand_p1 is not None:
+            hx1, hy1 = int(self.hand_p1[0] * fw), int(self.hand_p1[1] * fh)
+            cv2.circle(frame, (hx1, hy1), 10, (255, 220, 0), 2, cv2.LINE_AA)
+            cv2.putText(frame, "1/2", (hx1 + 12, hy1 + 4),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.48, (255, 220, 0), 1, cv2.LINE_AA)
+
+        # Barra compacta na borda inferior (32px de altura)
+        btn_y1, btn_y2 = fh - 40, fh - 10
+        self.confirm_btn_rect = (fw // 2 - 225, btn_y1, fw // 2 - 75, btn_y2)
+        self.reset_btn_rect = (fw // 2 - 65, btn_y1, fw // 2 + 65, btn_y2)
+        self.prop_btn_rect = (fw // 2 + 75, btn_y1, fw // 2 + 225, btn_y2)
+
+        cv2.rectangle(frame, (self.confirm_btn_rect[0], btn_y1),
+                      (self.confirm_btn_rect[2], btn_y2), (25, 130, 65), -1)
+        cv2.rectangle(frame, (self.confirm_btn_rect[0], btn_y1),
+                      (self.confirm_btn_rect[2], btn_y2), (120, 240, 160), 1)
+        cv2.putText(frame, "OK [ENTER]", (self.confirm_btn_rect[0] + 24, btn_y1 + 21),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.48, (255, 255, 255), 1, cv2.LINE_AA)
+
+        cv2.rectangle(frame, (self.reset_btn_rect[0], btn_y1),
+                      (self.reset_btn_rect[2], btn_y2), (45, 55, 70), -1)
+        cv2.rectangle(frame, (self.reset_btn_rect[0], btn_y1),
+                      (self.reset_btn_rect[2], btn_y2), (160, 180, 200), 1)
+        cv2.putText(frame, "PADRAO [R]", (self.reset_btn_rect[0] + 18, btn_y1 + 21),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.48, (255, 255, 255), 1, cv2.LINE_AA)
+
+        prop_text = "PROP: ON [P]" if self.lock_aspect else "PROP: OFF [P]"
+        prop_bg = (35, 95, 135) if self.lock_aspect else (70, 70, 75)
+        cv2.rectangle(frame, (self.prop_btn_rect[0], btn_y1),
+                      (self.prop_btn_rect[2], btn_y2), prop_bg, -1)
+        cv2.rectangle(frame, (self.prop_btn_rect[0], btn_y1),
+                      (self.prop_btn_rect[2], btn_y2), (150, 210, 255), 1)
+        cv2.putText(frame, prop_text, (self.prop_btn_rect[0] + 18, btn_y1 + 21),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.48, (255, 255, 255), 1, cv2.LINE_AA)
+
+
+# ============================================================
+# DESENHO DA MÃO E GUIA DE BORDAS
 # ============================================================
 
 CONNECTIONS = [
@@ -480,6 +866,26 @@ def safe_draw_hand(frame: Frame, hand: HandLandmarks,
             cv2.circle(frame, (x, y), 5, point_color, -1)
     except Exception as e:
         print(f"Erro ao desenhar mão: {e}")
+
+
+def draw_active_roi_guides(frame: Frame) -> None:
+    fh, fw = frame.shape[:2]
+    x1 = int(CONFIG["roi_x1"] * fw)
+    y1 = int(CONFIG["roi_y1"] * fh)
+    x2 = int(CONFIG["roi_x2"] * fw)
+    y2 = int(CONFIG["roi_y2"] * fh)
+
+    cv2.rectangle(frame, (x1, y1), (x2, y2), (70, 140, 110), 1, cv2.LINE_AA)
+    tick = 18
+    color = (0, 230, 160)
+    cv2.line(frame, (x1, y1), (x1 + tick, y1), color, 2)
+    cv2.line(frame, (x1, y1), (x1, y1 + tick), color, 2)
+    cv2.line(frame, (x2, y1), (x2 - tick, y1), color, 2)
+    cv2.line(frame, (x2, y1), (x2, y1 + tick), color, 2)
+    cv2.line(frame, (x1, y2), (x1 + tick, y2), color, 2)
+    cv2.line(frame, (x1, y2), (x1, y2 - tick), color, 2)
+    cv2.line(frame, (x2, y2), (x2 - tick, y2), color, 2)
+    cv2.line(frame, (x2, y2), (x2, y2 - tick), color, 2)
 
 
 # ============================================================
@@ -631,7 +1037,7 @@ class CameraManager:
 
 
 # ============================================================
-# JANELA FANTASMA
+# JANELA FANTASMA (COM ALTERNÂNCIA PARA MODO CALIBRAÇÃO)
 # ============================================================
 
 class GhostWindow:
@@ -639,6 +1045,8 @@ class GhostWindow:
         self.window_name = "Gesture Recognition"
         self.hwnd = None
         self.user32 = None
+        self.base_ex_style = 0
+        self.interactive = False
         self.last_check = 0.0
         self.check_interval = 0.3
         self.GWL_EXSTYLE = -20
@@ -668,20 +1076,38 @@ class GhostWindow:
             self.hwnd = self.user32.FindWindowW(None, self.window_name)
             if not self.hwnd:
                 return False
-            ex_style = self.user32.GetWindowLongW(self.hwnd, self.GWL_EXSTYLE)
-            new_style = (ex_style | self.WS_EX_LAYERED | self.WS_EX_TRANSPARENT |
-                         self.WS_EX_TOPMOST | self.WS_EX_NOACTIVATE | self.WS_EX_TOOLWINDOW)
-            self.user32.SetWindowLongW(self.hwnd, self.GWL_EXSTYLE, new_style)
-            self.user32.SetWindowPos(self.hwnd, 0, 0, 0, 0, 0,
-                                     self.SWP_NOMOVE | self.SWP_NOSIZE |
-                                     self.SWP_NOACTIVATE | self.SWP_FRAMECHANGED)
-            self.user32.SetLayeredWindowAttributes(self.hwnd, 0, 100, 2)
+            self.base_ex_style = self.user32.GetWindowLongW(self.hwnd, self.GWL_EXSTYLE)
+            self.set_interactive(False)
             self.force_topmost()
             return True
         except Exception as e:
             print(f"⚠ Erro janela: {e}")
             cv2.namedWindow(self.window_name, cv2.WINDOW_NORMAL)
             return False
+
+    def set_interactive(self, interactive: bool) -> None:
+        self.interactive = interactive
+        if not self.hwnd or not self.user32:
+            return
+        try:
+            if interactive:
+                new_style = (self.base_ex_style | self.WS_EX_LAYERED |
+                             self.WS_EX_TOPMOST | self.WS_EX_TOOLWINDOW)
+                alpha = 215
+                swp_flags = self.SWP_NOMOVE | self.SWP_NOSIZE | self.SWP_SHOWWINDOW | self.SWP_FRAMECHANGED
+            else:
+                new_style = (self.base_ex_style | self.WS_EX_LAYERED | self.WS_EX_TRANSPARENT |
+                             self.WS_EX_TOPMOST | self.WS_EX_NOACTIVATE | self.WS_EX_TOOLWINDOW)
+                alpha = 100
+                swp_flags = self.SWP_NOMOVE | self.SWP_NOSIZE | self.SWP_NOACTIVATE | self.SWP_FRAMECHANGED
+
+            self.user32.SetWindowLongW(self.hwnd, self.GWL_EXSTYLE, new_style)
+            self.user32.SetWindowPos(self.hwnd, self.HWND_TOPMOST, 0, 0, 0, 0, swp_flags)
+            self.user32.SetLayeredWindowAttributes(self.hwnd, 0, alpha, 2)
+            if interactive:
+                self.user32.SetForegroundWindow(self.hwnd)
+        except Exception:
+            pass
 
     def force_topmost(self):
         if not self.hwnd or not self.user32:
@@ -721,156 +1147,56 @@ class GhostWindow:
 
 
 # ============================================================
-# ESTADO GLOBAL DO APP (compartilhado com a thread da bandeja)
-# ============================================================
-
-class AppState:
-    def __init__(self):
-        self.stop_requested: bool = False
-        self.camera_queue: "queue.Queue[int]" = queue.Queue()
-        self.toast_text: str = ""
-        self.toast_until: float = 0.0
-        self._lock = threading.Lock()
-
-    def request_camera(self, index: int) -> None:
-        self.camera_queue.put(index)
-
-    def request_stop(self) -> None:
-        with self._lock:
-            self.stop_requested = True
-
-    def should_stop(self) -> bool:
-        with self._lock:
-            return self.stop_requested
-
-    def set_toast(self, text: str, seconds: float = 1.8) -> None:
-        self.toast_text = text
-        self.toast_until = time.perf_counter() + seconds
-
-
-# ============================================================
-# ÍCONE NA BANDEJA DO SISTEMA
-# ============================================================
-
-class TrayIcon:
-    """Bandeja do sistema: trocar câmera, abrir configurações e sair."""
-
-    def __init__(self, state: AppState, cam_manager: CameraManager):
-        self.state = state
-        self.cam_manager = cam_manager
-        self.icon = None
-
-    def _create_image(self):
-        from PIL import Image, ImageDraw
-        img = Image.new("RGB", (64, 64), (25, 25, 30))
-        d = ImageDraw.Draw(img)
-        d.ellipse((18, 30, 46, 58), fill=(80, 170, 255))
-        for i, x in enumerate((20, 29, 38, 47)):
-            h = 18 if i in (1, 2) else 12
-            d.rounded_rectangle((x - 4, 30 - h, x + 4, 32), radius=3, fill=(80, 170, 255))
-        return img
-
-    def _switch_camera(self, index: int):
-        def handler(icon, item):
-            self.state.request_camera(index)
-        return handler
-
-    def _open_config(self, icon=None, item=None):
-        try:
-            if not os.path.exists(CONFIG_PATH):
-                save_config(CONFIG)
-            if platform.system() == "Windows":
-                os.startfile(CONFIG_PATH)
-            elif platform.system() == "Darwin":
-                subprocess.Popen(["open", CONFIG_PATH])
-            else:
-                subprocess.Popen(["xdg-open", CONFIG_PATH])
-            self.state.set_toast("Abrindo config.json")
-        except Exception as e:
-            print(f"⚠️ Erro ao abrir config.json: {e}")
-
-    def _quit(self, icon=None, item=None):
-        self.state.request_stop()
-        try:
-            icon.stop()
-        except Exception:
-            pass
-
-    def run(self) -> None:
-        try:
-            import pystray
-        except ImportError:
-            print("⚠️ pystray não instalado — rodando sem ícone de bandeja.")
-            print("   (pip install pystray pillow)")
-            return
-
-        camera_items = [
-            pystray.MenuItem(
-                f"Câmera {idx}",
-                self._switch_camera(idx),
-                checked=lambda item, i=idx: self.cam_manager.current_index == i,
-                radio=True
-            )
-            for idx in self.cam_manager.available_cameras
-        ]
-
-        menu = pystray.Menu(
-            pystray.MenuItem("Câmeras", pystray.Menu(*camera_items)),
-            pystray.MenuItem("Abrir configurações", self._open_config),
-            pystray.Menu.SEPARATOR,
-            pystray.MenuItem("Sair", self._quit)
-        )
-
-        self.icon = pystray.Icon("gesture_control", self._create_image(),
-                                 "Controle por Gestos", menu)
-        threading.Thread(target=self.icon.run, daemon=True).start()
-        print("✓ Ícone de bandeja ativo (clique para trocar câmera, abrir config ou sair)")
-
-
-# ============================================================
 # INDICADORES DE INTERFACE (toast e anel de progresso)
 # ============================================================
 
-def draw_camera_indicator(frame: Frame, cam_manager: CameraManager) -> None:
+class ToastBanner:
+    def __init__(self):
+        self.text: str = ""
+        self.until: float = 0.0
+
+    def show(self, text: str, seconds: float = 1.8) -> None:
+        self.text = text
+        self.until = time.perf_counter() + seconds
+
+    def draw(self, frame: Frame, now: float) -> None:
+        if not self.text or now > self.until:
+            return
+        h, w = frame.shape[:2]
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        font_scale, thickness = 0.85, 2
+        (tw, th), baseline = cv2.getTextSize(self.text, font, font_scale, thickness)
+        cx, cy = w // 2, int(h * 0.10)
+        overlay = frame.copy()
+        cv2.rectangle(overlay, (cx - tw // 2 - 18, cy - th - 14), (cx + tw // 2 + 18, cy + baseline + 14),
+                      (30, 90, 30), -1)
+        cv2.addWeighted(overlay, 0.75, frame, 0.25, 0, frame)
+        cv2.rectangle(frame, (cx - tw // 2 - 18, cy - th - 14), (cx + tw // 2 + 18, cy + baseline + 14),
+                      (120, 220, 120), 2)
+        cv2.putText(frame, self.text, (cx - tw // 2, cy), font, font_scale, (255, 255, 255), thickness)
+
+
+def draw_hud_footer(frame: Frame, cam_manager: CameraManager) -> None:
     try:
         if frame is None:
             return
         h, w = frame.shape[:2]
         cam_name = cam_manager.get_current_camera_name()
         cam_idx = cam_manager.current_index
-        text = f"[{cam_idx}] {cam_name}"
+        text = f"[{cam_idx}] {cam_name}  |  Alt+C: Bordas  |  Alt+1..5: Camera  |  Alt+O: Config  |  Alt+ESC: Sair"
         font = cv2.FONT_HERSHEY_SIMPLEX
-        font_scale, thickness, margin = 0.4, 1, 10
+        font_scale, thickness, margin = 0.42, 1, 10
         (text_w, text_h), baseline = cv2.getTextSize(text, font, font_scale, thickness)
         x, y = w - text_w - margin, h - margin
         overlay = frame.copy()
-        cv2.rectangle(overlay, (x - 5, y - text_h - 5), (x + text_w + 5, y + baseline + 5), (0, 0, 0), -1)
+        cv2.rectangle(overlay, (x - 6, y - text_h - 5), (x + text_w + 6, y + baseline + 5), (0, 0, 0), -1)
         cv2.addWeighted(overlay, 0.6, frame, 0.4, 0, frame)
         cv2.putText(frame, text, (x, y), font, font_scale, (255, 255, 255), thickness)
     except Exception as e:
         print(f"Erro ao desenhar indicador: {e}")
 
 
-def draw_toast(frame: Frame, state: AppState, now: float) -> None:
-    if not state.toast_text or now > state.toast_until:
-        return
-    h, w = frame.shape[:2]
-    text = state.toast_text
-    font = cv2.FONT_HERSHEY_SIMPLEX
-    font_scale, thickness = 0.9, 2
-    (tw, th), baseline = cv2.getTextSize(text, font, font_scale, thickness)
-    cx, cy = w // 2, int(h * 0.12)
-    overlay = frame.copy()
-    cv2.rectangle(overlay, (cx - tw // 2 - 18, cy - th - 14), (cx + tw // 2 + 18, cy + baseline + 14),
-                  (30, 90, 30), -1)
-    cv2.addWeighted(overlay, 0.75, frame, 0.25, 0, frame)
-    cv2.rectangle(frame, (cx - tw // 2 - 18, cy - th - 14), (cx + tw // 2 + 18, cy + baseline + 14),
-                  (120, 220, 120), 2)
-    cv2.putText(frame, text, (cx - tw // 2, cy), font, font_scale, (255, 255, 255), thickness)
-
-
 def draw_pinch_ring(frame: Frame, cx: int, cy: int, progress: float) -> None:
-    """Anel de progresso: mostra quanto falta para virar drag."""
     radius = 26
     if progress < 1.0:
         cv2.ellipse(frame, (cx, cy), (radius, radius), -90, 0,
@@ -885,6 +1211,7 @@ def draw_pinch_ring(frame: Frame, cx: int, cy: int, progress: float) -> None:
 # ============================================================
 
 def reset_all_runtime_state(swipe_detectors, gesture_machines, pinch_controllers,
+                            landmark_filters, finger_states,
                             point_trails, prev_wrists, last_hand_seen, zoom_controller,
                             scroll_anchors, scroll_px, alt_tab_state) -> None:
     for sd in swipe_detectors:
@@ -893,9 +1220,12 @@ def reset_all_runtime_state(swipe_detectors, gesture_machines, pinch_controllers
         gm.reset()
     for pc in pinch_controllers:
         pc.disarm()
+    for lf in landmark_filters:
+        lf.reset()
     for pt in point_trails:
         pt.clear()
     for i in range(2):
+        finger_states[i] = {"index": False, "middle": False, "ring": False, "pinky": False}
         prev_wrists[i] = None
         last_hand_seen[i] = 0.0
         scroll_anchors[0][i] = None
@@ -910,8 +1240,9 @@ def reset_all_runtime_state(swipe_detectors, gesture_machines, pinch_controllers
 
 
 def main() -> None:
-    state = AppState()
     config_watcher = ConfigWatcher(CONFIG_PATH, interval=0.5)
+    hotkeys = GlobalHotkeyPoller()
+    toast = ToastBanner()
 
     cam_manager = CameraManager(max_cameras=5)
     if CONFIG["camera"] in cam_manager.available_cameras:
@@ -921,25 +1252,35 @@ def main() -> None:
     ghost_window.setup()
     ghost_window.set_fullscreen()
 
-    tray = TrayIcon(state, cam_manager)
-    tray.run()
+    calibrator = BorderCalibrator()
+    calibration_mode = True
+    ghost_window.set_interactive(True)
+    cv2.setMouseCallback(ghost_window.window_name, calibrator.on_mouse)
 
     options = handLandmarkerOptions(
         base_options=BaseOptions(model_asset_path=MODEL_PATH),
         running_mode=VisionRunningMode.VIDEO,
         num_hands=2,
-        min_hand_detection_confidence=0.45,
-        min_hand_presence_confidence=0.45,
-        min_tracking_confidence=0.45
+        min_hand_detection_confidence=0.5,
+        min_hand_presence_confidence=0.5,
+        min_tracking_confidence=0.55
     )
 
-    # Estado dos gestos
     swipe_detectors = [SafeSwipeDetector(), SafeSwipeDetector()]
     gesture_machines = [
-        SafeGestureStateMachine(enter_ms=45.0, exit_ms=140.0),
-        SafeGestureStateMachine(enter_ms=45.0, exit_ms=140.0),
+        SafeGestureStateMachine(enter_ms=50.0, switch_ms=110.0, unknown_hold_ms=220.0),
+        SafeGestureStateMachine(enter_ms=50.0, switch_ms=110.0, unknown_hold_ms=220.0),
     ]
     pinch_controllers = [PinchActionController(), PinchActionController()]
+    landmark_filters = [
+        LandmarkOneEuroFilter(min_cutoff=1.35, beta=0.045),
+        LandmarkOneEuroFilter(min_cutoff=1.35, beta=0.045),
+    ]
+    finger_states: List[Dict[str, bool]] = [
+        {"index": False, "middle": False, "ring": False, "pinky": False},
+        {"index": False, "middle": False, "ring": False, "pinky": False},
+    ]
+
     scroll_anchor_x: List[Optional[float]] = [None, None]
     scroll_anchor_y: List[Optional[float]] = [None, None]
     scroll_start_x_px: List[Optional[int]] = [None, None]
@@ -947,7 +1288,7 @@ def main() -> None:
     point_trails: List[deque] = [deque(maxlen=30), deque(maxlen=30)]
     prev_wrists: List[Optional[Tuple[float, float]]] = [None, None]
     last_hand_seen: List[float] = [0.0, 0.0]
-    hand_occlusion_grace_sec = 0.12
+    hand_occlusion_grace_sec = 0.16
 
     zoom_controller = SafeDualPinchZoom()
     click_visuals: List[Tuple[int, int, float]] = []
@@ -963,40 +1304,61 @@ def main() -> None:
     last_debug = time.perf_counter()
     start_time_ms = int(time.perf_counter() * 1000)
     last_timestamp_ms = -1
+    running = True
+
+    def switch_camera_action(target_cam: int) -> None:
+        if cam_manager.switch_to_camera(target_cam):
+            reset_all_runtime_state(swipe_detectors, gesture_machines,
+                                    pinch_controllers, landmark_filters, finger_states,
+                                    point_trails, prev_wrists,
+                                    last_hand_seen, zoom_controller,
+                                    (scroll_anchor_x, scroll_anchor_y),
+                                    (scroll_start_x_px, scroll_start_y_px),
+                                    alt_tab_state)
+            toast.show(f"Camera {target_cam} ativa")
+            if CONFIG["camera"] != target_cam:
+                CONFIG["camera"] = target_cam
+                save_config(CONFIG)
+                config_watcher.notify_saved()
+
+    def enter_calibration_action() -> None:
+        nonlocal calibration_mode
+        reset_all_runtime_state(swipe_detectors, gesture_machines,
+                                pinch_controllers, landmark_filters, finger_states,
+                                point_trails, prev_wrists,
+                                last_hand_seen, zoom_controller,
+                                (scroll_anchor_x, scroll_anchor_y),
+                                (scroll_start_x_px, scroll_start_y_px),
+                                alt_tab_state)
+        calibrator.sync_from_config()
+        calibration_mode = True
+        ghost_window.set_interactive(True)
+        cv2.setMouseCallback(ghost_window.window_name, calibrator.on_mouse)
 
     print("\n🔥 SCRIPT INICIADO!")
     print(f"⚙️  Configurações monitoradas em tempo real: {CONFIG_PATH}")
-    print("📹 Trocar câmera: ícone da bandeja (1..5 com a janela em foco)")
-    print("🖱  PINCH curto = CLICK | PINCH prolongado = ARRASTAR")
-    print("AVISO: Pressione ESC na janela ou 'Sair' na bandeja para encerrar.\n")
+    print("📐 Pré-marcação de bordas ativa: arraste o retângulo proporcional à tela e aperte ENTER.")
+    print("⌨️  Atalhos globais: Alt+C (bordas) | Alt+1..5 (câmera) | Alt+O (config) | Alt+ESC (sair)\n")
 
     try:
         with handLandmarker.create_from_options(options) as landmarker:
-            while not state.should_stop():
-                # ---- recarga automática do config.json ----
-                if config_watcher.check_and_reload():
-                    state.set_toast("Configuracao recarregada")
+            while running:
+                action = hotkeys.poll()
+                if action == "QUIT":
+                    break
+                elif action == "RECALIBRATE" and not calibration_mode:
+                    enter_calibration_action()
+                elif action == "OPEN_CONFIG":
+                    open_config_file()
+                    toast.show("Abrindo config.json")
+                elif action and action.startswith("CAM_"):
+                    switch_camera_action(int(action.split("_")[1]))
+
+                if not calibration_mode and config_watcher.check_and_reload():
+                    toast.show("Configuracao recarregada")
                     target_cam = int(CONFIG["camera"])
                     if target_cam != cam_manager.current_index and target_cam in cam_manager.available_cameras:
-                        state.request_camera(target_cam)
-
-                # ---- pedidos vindos da bandeja ----
-                try:
-                    requested_cam = state.camera_queue.get_nowait()
-                    if cam_manager.switch_to_camera(requested_cam):
-                        reset_all_runtime_state(swipe_detectors, gesture_machines,
-                                                pinch_controllers, point_trails, prev_wrists,
-                                                last_hand_seen, zoom_controller,
-                                                (scroll_anchor_x, scroll_anchor_y),
-                                                (scroll_start_x_px, scroll_start_y_px),
-                                                alt_tab_state)
-                        state.set_toast(f"Câmera {requested_cam} ativa")
-                        if CONFIG["camera"] != requested_cam:
-                            CONFIG["camera"] = requested_cam
-                            save_config(CONFIG)
-                            config_watcher.notify_saved()
-                except queue.Empty:
-                    pass
+                        switch_camera_action(target_cam)
 
                 camera = cam_manager.get_camera()
                 if camera is None:
@@ -1013,8 +1375,8 @@ def main() -> None:
                 frame_count += 1
                 now = time.perf_counter()
 
-                # Não força janela ao topo durante Alt+Tab, Zoom ou DRAG
-                if (not alt_tab_state["active"]
+                if (not calibration_mode
+                        and not alt_tab_state["active"]
                         and not zoom_controller.active
                         and not any(pc.dragging for pc in pinch_controllers)):
                     ghost_window.maintain_topmost()
@@ -1028,7 +1390,6 @@ def main() -> None:
                 frame = cv2.flip(frame, 1)
                 frame_h, frame_w = frame.shape[:2]
 
-                # Reduz resolução antes do MediaPipe para aumentar FPS sem afetar o desenho
                 small_frame = cv2.resize(frame, (640, 360), interpolation=cv2.INTER_LINEAR)
                 rgb = cv2.cvtColor(small_frame, cv2.COLOR_BGR2RGB)
                 mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
@@ -1041,51 +1402,108 @@ def main() -> None:
 
                 result = landmarker.detect_for_video(mp_image, timestamp_ms)
 
+                # ================================================
+                # MODO 1: PRÉ-MARCAÇÃO DAS BORDAS PROPORCIONAIS
+                # ================================================
+                if calibration_mode:
+                    first_hand = (result.hand_landmarks[0]
+                                  if result.hand_landmarks and len(result.hand_landmarks) > 0
+                                  else None)
+                    if first_hand is not None:
+                        smooth_cal_hand = landmark_filters[0].apply(first_hand, now)
+                        safe_draw_hand(frame, smooth_cal_hand, color=(200, 255, 220), point_color=(0, 255, 255))
+                        hand_prog = calibrator.update_hand_calibration(smooth_cal_hand, now)
+                        if hand_prog > 0.0 and len(smooth_cal_hand) > 8:
+                            rx = int((smooth_cal_hand[4].x + smooth_cal_hand[8].x) * 0.5 * frame_w)
+                            ry = int((smooth_cal_hand[4].y + smooth_cal_hand[8].y) * 0.5 * frame_h)
+                            draw_pinch_ring(frame, rx, ry, hand_prog)
+                    else:
+                        landmark_filters[0].reset()
+
+                    calibrator.draw(frame)
+                    cv2.imshow(ghost_window.window_name, frame)
+
+                    key = cv2.waitKey(1) & 0xFF
+                    if key in (13, 32) or calibrator.confirmed:
+                        CONFIG["roi_x1"] = round(calibrator.x1, 4)
+                        CONFIG["roi_y1"] = round(calibrator.y1, 4)
+                        CONFIG["roi_x2"] = round(calibrator.x2, 4)
+                        CONFIG["roi_y2"] = round(calibrator.y2, 4)
+                        save_config(CONFIG)
+                        config_watcher.notify_saved()
+                        calibration_mode = False
+                        landmark_filters[0].reset()
+                        cv2.setMouseCallback(ghost_window.window_name, lambda *args: None)
+                        ghost_window.set_interactive(False)
+                        toast.show("Bordas calibradas e salvas!")
+                        print(f"✓ Bordas calibradas: ({CONFIG['roi_x1']}, {CONFIG['roi_y1']}) -> "
+                              f"({CONFIG['roi_x2']}, {CONFIG['roi_y2']})")
+                    elif key in (ord('p'), ord('P')):
+                        calibrator.lock_aspect = not calibrator.lock_aspect
+                    elif key in (ord('r'), ord('R')):
+                        calibrator.reset_default_proportional()
+                    elif key == 27:
+                        calibration_mode = False
+                        landmark_filters[0].reset()
+                        cv2.setMouseCallback(ghost_window.window_name, lambda *args: None)
+                        ghost_window.set_interactive(False)
+                        toast.show("Usando bordas do config.json")
+                    continue
+
+                # ================================================
+                # MODO 2: OPERAÇÃO NORMAL DE GESTOS
+                # ================================================
+                draw_active_roi_guides(frame)
+
                 active_gestures = ["NONE", "NONE"]
-                assigned_hands: List[Optional[HandLandmarks]] = [None, None]
+                raw_assigned: List[Optional[HandLandmarks]] = [None, None]
 
                 if result.hand_landmarks and len(result.hand_landmarks) > 0:
-                    curr_hands = list(result.hand_landmarks[:2])
-                    unmatched_curr = []
-                    available_indices = [0, 1]
+                    curr_hands = [h for h in result.hand_landmarks[:2] if h is not None and len(h) >= 21]
 
-                    for hand in curr_hands:
-                        if hand is None or len(hand) == 0:
-                            continue
+                    pairs = []
+                    for h_idx, hand in enumerate(curr_hands):
                         wx, wy = hand[0].x, hand[0].y
-                        best_i = None
-                        min_d = float('inf')
-                        for i in available_indices:
-                            if prev_wrists[i] is not None:
-                                d = math.hypot(wx - prev_wrists[i][0], wy - prev_wrists[i][1])
-                                if d < 0.25 and d < min_d:
-                                    min_d = d
-                                    best_i = i
-                        if best_i is not None:
-                            assigned_hands[best_i] = hand
-                            available_indices.remove(best_i)
-                        else:
-                            unmatched_curr.append(hand)
+                        for slot in range(2):
+                            if prev_wrists[slot] is not None:
+                                d = math.hypot(wx - prev_wrists[slot][0], wy - prev_wrists[slot][1])
+                                if d < 0.35:
+                                    pairs.append((d, h_idx, slot))
+                    pairs.sort(key=lambda item: item[0])
 
-                    for hand in unmatched_curr:
-                        if available_indices:
-                            i = available_indices.pop(0)
-                            assigned_hands[i] = hand
+                    used_h = set()
+                    used_slots = set()
+                    for _, h_idx, slot in pairs:
+                        if h_idx not in used_h and slot not in used_slots:
+                            raw_assigned[slot] = curr_hands[h_idx]
+                            used_h.add(h_idx)
+                            used_slots.add(slot)
 
+                    for h_idx, hand in enumerate(curr_hands):
+                        if h_idx in used_h:
+                            continue
+                        for slot in range(2):
+                            if slot not in used_slots:
+                                raw_assigned[slot] = hand
+                                used_slots.add(slot)
+                                break
+
+                assigned_hands: List[Optional[List[_Point2D]]] = [None, None]
                 for i in range(2):
-                    if assigned_hands[i] is not None and len(assigned_hands[i]) > 0:
-                        prev_wrists[i] = (assigned_hands[i][0].x, assigned_hands[i][0].y)
+                    if raw_assigned[i] is not None:
+                        prev_wrists[i] = (raw_assigned[i][0].x, raw_assigned[i][0].y)
                         last_hand_seen[i] = now
+                        assigned_hands[i] = landmark_filters[i].apply(raw_assigned[i], now)
                     elif (now - last_hand_seen[i]) > hand_occlusion_grace_sec:
                         prev_wrists[i] = None
+                        landmark_filters[i].reset()
 
                 # ------------------------------------------------
                 # LOOP POR MÃO
                 # ------------------------------------------------
                 for i in range(2):
                     hand = assigned_hands[i]
-                    if hand is None or len(hand) == 0:
-                        # Tolera oclusão rápida (< 120ms) antes de soltar drag ou resetar estado
+                    if hand is None or len(hand) < 21:
                         if (now - last_hand_seen[i]) > hand_occlusion_grace_sec:
                             pinch_progress[i] = 0.0
                             point_trails[i].clear()
@@ -1093,6 +1511,7 @@ def main() -> None:
                             scroll_anchor_y[i] = None
                             scroll_start_x_px[i] = None
                             scroll_start_y_px[i] = None
+                            finger_states[i] = {"index": False, "middle": False, "ring": False, "pinky": False}
                             gesture_machines[i].reset()
                             for ev in pinch_controllers[i].disarm():
                                 if ev == "DRAG_END" and i == 0:
@@ -1104,21 +1523,21 @@ def main() -> None:
                     color = (255, 255, 255) if i == 0 else (255, 0, 0)
                     safe_draw_hand(frame, hand, color=color, point_color=(0, 255, 0))
 
-                    fingers = safe_get_fingers(hand)
+                    finger_states[i] = update_fingers_with_hysteresis(hand, finger_states[i])
                     current_state = gesture_machines[i].current
                     is_pinching_or_dragging = (current_state == "PINCH" or pinch_controllers[i].dragging)
 
-                    index_tip = hand[8] if len(hand) > 8 else None
+                    index_tip = hand[8]
                     swipe = None
-                    if index_tip is not None and not is_pinching_or_dragging:
+                    if not is_pinching_or_dragging:
                         swipe = swipe_detectors[i].update(index_tip.x, index_tip.y, now)
-                    elif is_pinching_or_dragging:
+                    else:
                         swipe_detectors[i].reset()
 
                     if swipe:
                         detected_gesture = swipe
                     else:
-                        detected_gesture = classify_gesture_with_hysteresis(hand, fingers, current_state)
+                        detected_gesture = classify_gesture_with_hysteresis(hand, finger_states[i], current_state)
 
                     active_gesture, events = gesture_machines[i].update(detected_gesture, now)
                     active_gestures[i] = active_gesture
@@ -1136,32 +1555,33 @@ def main() -> None:
                         pc_events, pinch_progress[i] = pinch_controllers[i].update(now)
                         for ev in pc_events:
                             if ev == "CLICK" and i == 0:
-                                if len(hand) > 8:
-                                    px = int((hand[4].x + hand[8].x) / 2 * frame_w)
-                                    py = int((hand[4].y + hand[8].y) / 2 * frame_h)
-                                    click_visuals.append((px, py, now))
+                                px = int((hand[4].x + hand[8].x) / 2 * frame_w)
+                                py = int((hand[4].y + hand[8].y) / 2 * frame_h)
+                                click_visuals.append((px, py, now))
                                 safe_pyautogui_click()
                             elif ev == "DRAG_START" and i == 0:
                                 safe_pyautogui_mouse_down()
                     else:
                         pinch_progress[i] = 0.0
 
-                    # ---- controle do cursor 1:1 com cursor_speed dinâmico (POINT e PINCH) ----
-                    ix, iy = 0, 0
-
+                    # ---- controle do cursor proporcional às bordas calibradas + cursor_speed ----
                     if active_gesture in ("POINT", "PINCH"):
-                        if len(hand) > 8:
-                            if active_gesture == "PINCH":
-                                cx_n = (hand[4].x + hand[8].x) / 2.0
-                                cy_n = (hand[4].y + hand[8].y) / 2.0
-                            else:
-                                cx_n, cy_n = hand[8].x, hand[8].y
+                        if active_gesture == "PINCH":
+                            cx_n = (hand[4].x + hand[8].x) / 2.0
+                            cy_n = (hand[4].y + hand[8].y) / 2.0
+                        else:
+                            cx_n, cy_n = hand[8].x, hand[8].y
 
-                            speed = CONFIG["cursor_speed"]
-                            sx = 0.5 + (cx_n - 0.5) * speed
-                            sy = 0.5 + (cy_n - 0.5) * speed
-                            ix = int(max(0.0, min(1.0, sx)) * screen_w)
-                            iy = int(max(0.0, min(1.0, sy)) * screen_h)
+                        roi_w = max(CONFIG["roi_x2"] - CONFIG["roi_x1"], 1e-4)
+                        roi_h = max(CONFIG["roi_y2"] - CONFIG["roi_y1"], 1e-4)
+                        rel_x = (cx_n - CONFIG["roi_x1"]) / roi_w
+                        rel_y = (cy_n - CONFIG["roi_y1"]) / roi_h
+
+                        speed = CONFIG["cursor_speed"]
+                        sx = 0.5 + (rel_x - 0.5) * speed
+                        sy = 0.5 + (rel_y - 0.5) * speed
+                        ix = int(max(0.0, min(1.0, sx)) * screen_w)
+                        iy = int(max(0.0, min(1.0, sy)) * screen_h)
 
                         if i == 0:
                             smoothening = CONFIG["smoothening"]
@@ -1189,14 +1609,13 @@ def main() -> None:
                     else:
                         point_trails[i].clear()
 
-                    # anel de progresso do pinch
-                    if active_gesture == "PINCH" and len(hand) > 8:
+                    if active_gesture == "PINCH":
                         rx = int((hand[4].x + hand[8].x) / 2 * frame_w)
                         ry = int((hand[4].y + hand[8].y) / 2 * frame_h)
                         draw_pinch_ring(frame, rx, ry, pinch_progress[i])
 
                     # ---- scroll com punho (joystick clássico com âncora fixa) ----
-                    if active_gesture == "FIST" and len(hand) > 0:
+                    if active_gesture == "FIST":
                         wrist_x = hand[0].x
                         wrist_y = hand[0].y
                         wx = int(wrist_x * frame_w)
@@ -1279,7 +1698,7 @@ def main() -> None:
                 # GESTOS COM DUAS MÃOS
                 # ------------------------------------------------
                 if (assigned_hands[0] is not None and assigned_hands[1] is not None and
-                        len(assigned_hands[0]) > 8 and len(assigned_hands[1]) > 8):
+                        len(assigned_hands[0]) >= 21 and len(assigned_hands[1]) >= 21):
 
                     if active_gestures[0] == "OPEN" and active_gestures[1] == "OPEN":
                         current_x = assigned_hands[0][0].x
@@ -1355,18 +1774,22 @@ def main() -> None:
                         valid_clicks.append((cx, cy, ct))
                 click_visuals = valid_clicks
 
-                draw_toast(frame, state, now)
-                draw_camera_indicator(frame, cam_manager)
+                toast.draw(frame, now)
+                draw_hud_footer(frame, cam_manager)
 
                 cv2.imshow(ghost_window.window_name, frame)
 
-                # ---- teclado ----
+                # ---- teclado local (fallback caso a janela esteja em foco) ----
                 key = cv2.waitKey(1) & 0xFF
-                if key in (49, 50, 51, 52, 53):  # 1..5
-                    state.request_camera(key - 49)
-                    time.sleep(0.3)
-                elif key == 27:  # ESC
-                    state.request_stop()
+                if key in (49, 50, 51, 52, 53):
+                    switch_camera_action(key - 49)
+                elif key in (ord('c'), ord('C')):
+                    enter_calibration_action()
+                elif key in (ord('o'), ord('O')):
+                    open_config_file()
+                    toast.show("Abrindo config.json")
+                elif key == 27:
+                    running = False
 
     except KeyboardInterrupt:
         print("\n✓ Interrompido pelo usuário (Ctrl+C)")
