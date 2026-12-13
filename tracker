@@ -1,14 +1,14 @@
 # -*- coding: utf-8 -*-
 """
-Sistema de Reconhecimento de Gestos - Versao "Produto" (v2.5 - Calibracao Limpa & Anti-Flicker)
+Sistema de Reconhecimento de Gestos - Versao "Produto" (v2.7 - Cursor com Indicador + Medio)
 -----------------------------------------------------------------------------------------------
 Novidades desta versao:
-1.  Tela de pre-marcacao das bordas limpa (sem painel gigante obstruindo a area superior),
-    mantendo apenas controles compactos na borda inferior.
-2.  Filtro One Euro (1€ Filter) adaptativo nos 21 landmarks de cada mao.
-3.  Escala de mao invariante a inclinacao + histerese individual por dedo + maquina anti-flicker.
-4.  Pre-marcacao interativa das bordas (ROI) proporcional a tela + atalhos globais Alt+...
-5.  Captura em baixa latencia (CAP_DSHOW + BUFFERSIZE=1) e inferencia em 640x360.
+1.  Novo estado POINT_TWO: indicador + medio esticados e juntos movem o cursor pelo ponto
+    medio dos dois dedos, permitindo encostar o polegar no meio do indicador (PINCH_CLICK)
+    para clicar sem salto de cursor e sem ativar DRAG.
+2.  Tela de pre-marcacao das bordas limpa com controles compactos na borda inferior.
+3.  Filtro One Euro (1€ Filter) adaptativo nos 21 landmarks de cada mao + histerese dupla.
+4.  Captura em baixa latencia (CAP_DSHOW + BUFFERSIZE=1) e inferencia em 640x360.
 
 Requer: pip install opencv-python mediapipe pyautogui
 """
@@ -355,6 +355,24 @@ def safe_distance(a: Landmark, b: Landmark) -> float:
         return 0.0
 
 
+def point_to_segment_distance(p: Landmark, a: Landmark, b: Landmark) -> float:
+    """Menor distância 2D entre o ponto p e o segmento de reta ab."""
+    try:
+        if p is None or a is None or b is None:
+            return 0.0
+        ab_x, ab_y = b.x - a.x, b.y - a.y
+        ap_x, ap_y = p.x - a.x, p.y - a.y
+        ab_len_sq = ab_x * ab_x + ab_y * ab_y
+        if ab_len_sq <= 1e-12:
+            return math.hypot(ap_x, ap_y)
+        t = max(0.0, min(1.0, (ap_x * ab_x + ap_y * ab_y) / ab_len_sq))
+        proj_x = a.x + t * ab_x
+        proj_y = a.y + t * ab_y
+        return math.hypot(p.x - proj_x, p.y - proj_y)
+    except (AttributeError, TypeError):
+        return 0.0
+
+
 def safe_angle(a: Landmark, b: Landmark, c: Landmark) -> float:
     try:
         if a is None or b is None or c is None:
@@ -431,28 +449,50 @@ def classify_gesture_with_hysteresis(
 
     pinch_ratio = safe_distance(hand[4], hand[8]) / hand_scale
 
-    # 1. PINCH com histerese larga
+    # 1. PINCH clássico (ponta do polegar + ponta do indicador -> permite clique e drag)
     pinch_threshold = 0.31 if current_state == "PINCH" else 0.22
     if pinch_ratio < pinch_threshold:
         return "PINCH"
 
+    # 2. Indicador + médio esticados e juntos:
+    #    - Polegar encostando no meio do indicador -> PINCH_CLICK (apenas clique, sem drag)
+    #    - Polegar afastado -> POINT_TWO (cursor acompanha os dois dedos juntos)
+    if fingers["index"] and fingers["middle"] and not fingers["ring"]:
+        if current_state in ("PINCH_CLICK", "POINT_TWO") or not fingers["pinky"]:
+            tips_together_ratio = safe_distance(hand[8], hand[12]) / hand_scale
+            pips_together_ratio = safe_distance(hand[6], hand[10]) / hand_scale
+            # Segmento [6, 7] corresponde à falange média (metade do dedo indicador)
+            thumb_to_mid_index = point_to_segment_distance(hand[4], hand[6], hand[7]) / hand_scale
+
+            two_fingers_together = (
+                (tips_together_ratio < 0.35 and pips_together_ratio < 0.31)
+                if current_state in ("PINCH_CLICK", "POINT_TWO")
+                else (tips_together_ratio < 0.28 and pips_together_ratio < 0.26)
+            )
+
+            if two_fingers_together:
+                thumb_touch_limit = 0.33 if current_state == "PINCH_CLICK" else 0.26
+                if thumb_to_mid_index < thumb_touch_limit:
+                    return "PINCH_CLICK"
+                return "POINT_TWO"
+
     ext_count = sum(1 for is_ext in fingers.values() if is_ext)
 
-    # 2. FIST (punho fechado)
+    # 3. FIST (punho fechado)
     if current_state == "FIST":
         if ext_count <= 1 and pinch_ratio > 0.26:
             return "FIST"
     elif ext_count == 0 and pinch_ratio > 0.24:
         return "FIST"
 
-    # 3. OPEN (mão aberta)
+    # 4. OPEN (mão aberta)
     if current_state == "OPEN":
         if ext_count >= 3:
             return "OPEN"
     elif ext_count == 4:
         return "OPEN"
 
-    # 4. POINT (apontar)
+    # 5. POINT (apontar com apenas o indicador)
     if fingers["index"] and not fingers["middle"] and not fingers["ring"]:
         if current_state == "POINT" or not fingers["pinky"]:
             return "POINT"
@@ -564,11 +604,13 @@ class PinchActionController:
         self.pinch_since: Optional[float] = None
         self.clicked: bool = False
         self.dragging: bool = False
+        self.allow_drag: bool = True
 
-    def arm(self, now: float) -> None:
+    def arm(self, now: float, allow_drag: bool = True) -> None:
         self.pinch_since = now
         self.clicked = False
         self.dragging = False
+        self.allow_drag = allow_drag
 
     def disarm(self) -> List[str]:
         events: List[str] = []
@@ -577,6 +619,7 @@ class PinchActionController:
         self.pinch_since = None
         self.clicked = False
         self.dragging = False
+        self.allow_drag = True
         return events
 
     def update(self, now: float) -> Tuple[List[str], float]:
@@ -585,11 +628,16 @@ class PinchActionController:
         if self.pinch_since is None:
             return events, progress
         held = max(0.0, now - self.pinch_since)
-        progress = min(held / max(CONFIG["dwell_drag"], 0.01), 1.0)
+
+        if self.allow_drag:
+            progress = min(held / max(CONFIG["dwell_drag"], 0.01), 1.0)
+        else:
+            progress = min(held / max(CONFIG["dwell_click"], 0.01), 1.0)
+
         if not self.clicked and held >= CONFIG["dwell_click"]:
             events.append("CLICK")
             self.clicked = True
-        if not self.dragging and held >= CONFIG["dwell_drag"]:
+        if self.allow_drag and not self.dragging and held >= CONFIG["dwell_drag"]:
             events.append("DRAG_START")
             self.dragging = True
         return events, progress
@@ -622,12 +670,6 @@ class SafeDualPinchZoom:
 # ============================================================
 
 class BorderCalibrator:
-    """
-    Interface limpa para pré-marcar o retângulo proporcional à tela:
-    - Sem painel superior bloqueando a visão.
-    - Apenas o retângulo demarcado e 3 botões discretos na base da janela.
-    """
-
     def __init__(self):
         self.x1: float = CONFIG["roi_x1"]
         self.y1: float = CONFIG["roi_y1"]
@@ -782,7 +824,6 @@ class BorderCalibrator:
         rx1, ry1 = int(self.x1 * fw), int(self.y1 * fh)
         rx2, ry2 = int(self.x2 * fw), int(self.y2 * fh)
 
-        # Escurecimento sutil fora da área demarcada sem cobrir os controles
         overlay = frame.copy()
         cv2.rectangle(overlay, (0, 0), (fw, fh), (10, 10, 15), -1)
         cv2.addWeighted(overlay, 0.40, frame, 0.60, 0, frame)
@@ -805,7 +846,6 @@ class BorderCalibrator:
             cv2.putText(frame, "1/2", (hx1 + 12, hy1 + 4),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.48, (255, 220, 0), 1, cv2.LINE_AA)
 
-        # Barra compacta na borda inferior (32px de altura)
         btn_y1, btn_y2 = fh - 40, fh - 10
         self.confirm_btn_rect = (fw // 2 - 225, btn_y1, fw // 2 - 75, btn_y2)
         self.reset_btn_rect = (fw // 2 - 65, btn_y1, fw // 2 + 65, btn_y2)
@@ -1525,7 +1565,9 @@ def main() -> None:
 
                     finger_states[i] = update_fingers_with_hysteresis(hand, finger_states[i])
                     current_state = gesture_machines[i].current
-                    is_pinching_or_dragging = (current_state == "PINCH" or pinch_controllers[i].dragging)
+                    is_pinching_or_dragging = (
+                        current_state in ("PINCH", "PINCH_CLICK") or pinch_controllers[i].dragging
+                    )
 
                     index_tip = hand[8]
                     swipe = None
@@ -1542,21 +1584,27 @@ def main() -> None:
                     active_gesture, events = gesture_machines[i].update(detected_gesture, now)
                     active_gestures[i] = active_gesture
 
-                    # ---- pinch curto=click / pinch longo=drag ----
+                    # ---- pinch clássico (click + drag) e pinch_click (apenas click, sem drag) ----
                     for event in events:
                         if event == "PINCH_START":
-                            pinch_controllers[i].arm(now)
-                        elif event == "PINCH_END":
+                            pinch_controllers[i].arm(now, allow_drag=True)
+                        elif event == "PINCH_CLICK_START":
+                            pinch_controllers[i].arm(now, allow_drag=False)
+                        elif event in ("PINCH_END", "PINCH_CLICK_END"):
                             for ev in pinch_controllers[i].disarm():
                                 if ev == "DRAG_END" and i == 0:
                                     safe_pyautogui_mouse_up()
 
-                    if active_gesture == "PINCH":
+                    if active_gesture in ("PINCH", "PINCH_CLICK"):
                         pc_events, pinch_progress[i] = pinch_controllers[i].update(now)
                         for ev in pc_events:
                             if ev == "CLICK" and i == 0:
-                                px = int((hand[4].x + hand[8].x) / 2 * frame_w)
-                                py = int((hand[4].y + hand[8].y) / 2 * frame_h)
+                                if active_gesture == "PINCH":
+                                    px = int((hand[4].x + hand[8].x) / 2 * frame_w)
+                                    py = int((hand[4].y + hand[8].y) / 2 * frame_h)
+                                else:
+                                    px = int(hand[4].x * frame_w)
+                                    py = int(hand[4].y * frame_h)
                                 click_visuals.append((px, py, now))
                                 safe_pyautogui_click()
                             elif ev == "DRAG_START" and i == 0:
@@ -1565,10 +1613,13 @@ def main() -> None:
                         pinch_progress[i] = 0.0
 
                     # ---- controle do cursor proporcional às bordas calibradas + cursor_speed ----
-                    if active_gesture in ("POINT", "PINCH"):
+                    if active_gesture in ("POINT", "POINT_TWO", "PINCH", "PINCH_CLICK"):
                         if active_gesture == "PINCH":
                             cx_n = (hand[4].x + hand[8].x) / 2.0
                             cy_n = (hand[4].y + hand[8].y) / 2.0
+                        elif active_gesture in ("POINT_TWO", "PINCH_CLICK"):
+                            cx_n = (hand[8].x + hand[12].x) / 2.0
+                            cy_n = (hand[8].y + hand[12].y) / 2.0
                         else:
                             cx_n, cy_n = hand[8].x, hand[8].y
 
@@ -1612,6 +1663,10 @@ def main() -> None:
                     if active_gesture == "PINCH":
                         rx = int((hand[4].x + hand[8].x) / 2 * frame_w)
                         ry = int((hand[4].y + hand[8].y) / 2 * frame_h)
+                        draw_pinch_ring(frame, rx, ry, pinch_progress[i])
+                    elif active_gesture == "PINCH_CLICK":
+                        rx = int(hand[4].x * frame_w)
+                        ry = int(hand[4].y * frame_h)
                         draw_pinch_ring(frame, rx, ry, pinch_progress[i])
 
                     # ---- scroll com punho (joystick clássico com âncora fixa) ----
@@ -1681,7 +1736,12 @@ def main() -> None:
                 for i in range(2):
                     if assigned_hands[i] is not None and len(assigned_hands[i]) > 0:
                         hand = assigned_hands[i]
-                        gesture_text = active_gestures[i]
+                        if active_gestures[i] == "PINCH_CLICK":
+                            gesture_text = "PINCH (CLICK)"
+                        elif active_gestures[i] == "POINT_TWO":
+                            gesture_text = "POINT (2F)"
+                        else:
+                            gesture_text = active_gestures[i]
                         wx = int(hand[0].x * frame_w)
                         wy = int(hand[0].y * frame_h)
                         text_x = wx + 30
@@ -1725,7 +1785,8 @@ def main() -> None:
                             safe_pyautogui_key_up('alt')
                             alt_tab_state["anchor_x"] = None
 
-                    if active_gestures[0] == "PINCH" and active_gestures[1] == "PINCH":
+                    if (active_gestures[0] in ("PINCH", "PINCH_CLICK") and
+                            active_gestures[1] in ("PINCH", "PINCH_CLICK")):
                         h1 = assigned_hands[0][8]
                         h2 = assigned_hands[1][8]
                         p1_px = (int(h1.x * frame_w), int(h1.y * frame_h))
