@@ -1,4 +1,3 @@
-```markdown
 # Controle por Gestos
 
 Controle de funções do sistema Windows baseado em reconhecimento de gestos com as mãos em tempo real utilizando visão computacional (**OpenCV** + **MediaPipe**).
