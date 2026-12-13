@@ -1,13 +1,12 @@
 # -*- coding: utf-8 -*-
 """
-Sistema de Reconhecimento de Gestos - Versao "Produto" (v2.8 - Deteccao Universal de Camera)
+Sistema de Reconhecimento de Gestos - Versao "Produto" (v2.9 - Warm-up Real de Camera)
 -----------------------------------------------------------------------------------------------
 Novidades desta versao:
-1.  Deteccao universal de webcam para distribuicao em outros PCs:
-    - Valida leitura real de frames (ignora cameras virtuais vazias e sensores IR).
-    - Fallback automatico de backend no Windows (CAP_DSHOW -> CAP_MSMF -> CAP_ANY).
-    - Reaproveita a primeira camera validada sem fechar/reabrir o driver.
-    - Auto-failover se a camera ativa parar de enviar frames.
+1.  Warm-up ativo de camera (ate 2.2s) com confirmacao de frames consecutivos:
+    - Mantem a leitura ativa ate o sensor fisico acordar e estabilizar (evita o LED
+      acender e apagar sem abrir imagem em notebooks de terceiros).
+    - Abre primeiro na resolucao nativa e so aplica 1280x720 se o driver aceitar.
 2.  Cursor com indicador sozinho (POINT) ou indicador + medio juntos (POINT_TWO),
     e clique sem arrasto (PINCH_CLICK) ao encostar o polegar no meio do indicador.
 3.  Tela de pre-marcacao das bordas limpa + Filtro One Euro nos 21 landmarks.
@@ -1013,11 +1012,11 @@ def safe_pyautogui_press(key: str) -> None:
 
 
 # ============================================================
-# GERENCIADOR DE CÂMERAS (DETECÇÃO UNIVERSAL + AUTO-FAILOVER)
+# GERENCIADOR DE CÂMERAS (WARM-UP REAL + FALLBACK DE RESOLUÇÃO)
 # ============================================================
 
 class CameraManager:
-    def __init__(self, max_cameras: int = 6):
+    def __init__(self, max_cameras: int = 3):
         self.max_cameras = max_cameras
         self.current_index = 0
         self.camera: Optional[cv2.VideoCapture] = None
@@ -1030,11 +1029,26 @@ class CameraManager:
         self.camera_names = self._get_camera_names()
         print(f"📹 Câmeras funcionais detectadas: {self.available_cameras}")
 
+    @staticmethod
+    def _warm_up_and_verify(cap: cv2.VideoCapture, timeout_sec: float = 2.2, required_frames: int = 2) -> bool:
+        """
+        Mantém a câmera ativa até o sensor físico acordar (LED acender e estabilizar)
+        e entregar pelo menos `required_frames` consecutivos válidos.
+        """
+        deadline = time.perf_counter() + timeout_sec
+        consecutive_valid = 0
+        while time.perf_counter() < deadline:
+            ret, frame = cap.read()
+            if ret and frame is not None and frame.size > 0:
+                consecutive_valid += 1
+                if consecutive_valid >= required_frames:
+                    return True
+            else:
+                consecutive_valid = 0
+                time.sleep(0.04)
+        return False
+
     def _try_open_and_validate(self, index: int) -> Optional[cv2.VideoCapture]:
-        """
-        Tenta abrir o índice testando os backends disponíveis e exige
-        leitura real de pelo menos 1 frame válido (evita câmeras virtuais/IR).
-        """
         candidates: List[int] = []
         if index in self.working_backends:
             candidates.append(self.working_backends[index])
@@ -1048,23 +1062,25 @@ class CameraManager:
                 cap.release()
                 continue
 
+            # 1. Acorda a câmera na resolução nativa antes de alterar propriedades
+            if not self._warm_up_and_verify(cap, timeout_sec=2.2, required_frames=2):
+                cap.release()
+                continue
+
+            # 2. Tenta habilitar baixa latência e 1280x720; se o driver engasgar, mantém nativo
             cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
             cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
             cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
 
-            valid = False
-            for _ in range(6):
-                ret, frame = cap.read()
-                if ret and frame is not None and frame.size > 0:
-                    valid = True
-                    break
-                time.sleep(0.02)
+            if not self._warm_up_and_verify(cap, timeout_sec=0.8, required_frames=1):
+                cap.release()
+                cap = cv2.VideoCapture(index, backend)
+                if not cap.isOpened() or not self._warm_up_and_verify(cap, timeout_sec=2.2, required_frames=2):
+                    cap.release()
+                    continue
 
-            if valid:
-                self.working_backends[index] = backend
-                return cap
-
-            cap.release()
+            self.working_backends[index] = backend
+            return cap
 
         return None
 
@@ -1074,7 +1090,6 @@ class CameraManager:
             cap = self._try_open_and_validate(i)
             if cap is not None:
                 available.append(i)
-                # Mantém a primeira câmera funcional já aberta sem fechar/reabrir o driver
                 if self.camera is None:
                     self.camera = cap
                     self.current_index = i
@@ -1102,7 +1117,7 @@ class CameraManager:
         if self.camera is not None:
             self.camera.release()
             self.camera = None
-            time.sleep(0.10)
+            time.sleep(0.15)
 
         cap = self._try_open_and_validate(index)
         if cap is None:
@@ -1116,7 +1131,6 @@ class CameraManager:
 
     def switch_to_camera(self, index: int) -> bool:
         if index not in self.available_cameras:
-            # Re-escaneia caso uma webcam USB tenha sido plugada depois de iniciar
             self.available_cameras = self._detect_cameras()
             self.camera_names = self._get_camera_names()
             if index not in self.available_cameras:
@@ -1127,7 +1141,6 @@ class CameraManager:
         return self._open_camera(index)
 
     def fallback_next_camera(self) -> bool:
-        """Alterna automaticamente para a próxima câmera funcional se a atual travar."""
         self.available_cameras = self._detect_cameras()
         self.camera_names = self._get_camera_names()
         if self.camera is not None and self.camera.isOpened():
@@ -1257,7 +1270,7 @@ class GhostWindow:
 
 
 # ============================================================
-# INDICADORES DE INTERFACE (toast e anel de progresso)
+# INDICADORES DE INTERFACE (toast, erro de câmera e anel)
 # ============================================================
 
 class ToastBanner:
@@ -1284,6 +1297,22 @@ class ToastBanner:
         cv2.rectangle(frame, (cx - tw // 2 - 18, cy - th - 14), (cx + tw // 2 + 18, cy + baseline + 14),
                       (120, 220, 120), 2)
         cv2.putText(frame, self.text, (cx - tw // 2, cy), font, font_scale, (255, 255, 255), thickness)
+
+
+def draw_camera_error_screen(window_name: str) -> None:
+    canvas = np.zeros((720, 1280, 3), dtype=np.uint8)
+    lines = [
+        ("Nenhuma webcam enviou imagem", 0.95, (80, 120, 255), 250),
+        ("1. Feche apps usando a camera (Teams, Zoom, Discord, OBS, navegador)", 0.62, (230, 230, 230), 320),
+        ("2. Windows: Configuracoes - Privacidade - Camera (permitir apps desktop)", 0.62, (230, 230, 230), 365),
+        ("3. Pressione Alt+1, Alt+2 ou Alt+3 para trocar de camera | Alt+ESC para sair", 0.58, (150, 230, 180), 425),
+    ]
+    for text, scale, color, y in lines:
+        (tw, _), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, scale, 2)
+        cv2.putText(canvas, text, ((1280 - tw) // 2, y),
+                    cv2.FONT_HERSHEY_SIMPLEX, scale, color, 2, cv2.LINE_AA)
+    cv2.imshow(window_name, canvas)
+    cv2.waitKey(1)
 
 
 def draw_hud_footer(frame: Frame, cam_manager: CameraManager) -> None:
@@ -1359,7 +1388,7 @@ def main() -> None:
     hotkeys = GlobalHotkeyPoller()
     toast = ToastBanner()
 
-    cam_manager = CameraManager(max_cameras=6)
+    cam_manager = CameraManager(max_cameras=3)
     saved_cam = int(CONFIG["camera"])
     if saved_cam in cam_manager.available_cameras and saved_cam != cam_manager.current_index:
         cam_manager.switch_to_camera(saved_cam)
@@ -1479,6 +1508,7 @@ def main() -> None:
 
                 camera = cam_manager.get_camera()
                 if camera is None:
+                    draw_camera_error_screen(ghost_window.window_name)
                     if not cam_manager.fallback_next_camera():
                         time.sleep(0.5)
                     continue
@@ -1486,9 +1516,10 @@ def main() -> None:
                 success, frame = camera.read()
                 if not success or frame is None or frame.size == 0:
                     consecutive_read_failures += 1
-                    if consecutive_read_failures >= 15:
+                    if consecutive_read_failures >= 30:
                         print("⚠️ Câmera atual parou de responder, buscando alternativa...")
                         consecutive_read_failures = 0
+                        draw_camera_error_screen(ghost_window.window_name)
                         if cam_manager.fallback_next_camera():
                             toast.show(f"Camera {cam_manager.current_index} ativa")
                     time.sleep(0.03)
