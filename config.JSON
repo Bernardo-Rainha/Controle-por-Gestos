@@ -1,0 +1,8 @@
+{
+  "camera": 0,
+  "smoothening": 2.5,
+  "scroll_speed": 500,
+  "dwell_click": 0.25,
+  "dwell_drag": 0.45,
+  "pause_open_time": 2.0
+}
