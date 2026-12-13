@@ -1,14 +1,16 @@
 # -*- coding: utf-8 -*-
 """
-Sistema de Reconhecimento de Gestos - Versao "Produto" (v2.7 - Cursor com Indicador + Medio)
+Sistema de Reconhecimento de Gestos - Versao "Produto" (v2.8 - Deteccao Universal de Camera)
 -----------------------------------------------------------------------------------------------
 Novidades desta versao:
-1.  Novo estado POINT_TWO: indicador + medio esticados e juntos movem o cursor pelo ponto
-    medio dos dois dedos, permitindo encostar o polegar no meio do indicador (PINCH_CLICK)
-    para clicar sem salto de cursor e sem ativar DRAG.
-2.  Tela de pre-marcacao das bordas limpa com controles compactos na borda inferior.
-3.  Filtro One Euro (1€ Filter) adaptativo nos 21 landmarks de cada mao + histerese dupla.
-4.  Captura em baixa latencia (CAP_DSHOW + BUFFERSIZE=1) e inferencia em 640x360.
+1.  Deteccao universal de webcam para distribuicao em outros PCs:
+    - Valida leitura real de frames (ignora cameras virtuais vazias e sensores IR).
+    - Fallback automatico de backend no Windows (CAP_DSHOW -> CAP_MSMF -> CAP_ANY).
+    - Reaproveita a primeira camera validada sem fechar/reabrir o driver.
+    - Auto-failover se a camera ativa parar de enviar frames.
+2.  Cursor com indicador sozinho (POINT) ou indicador + medio juntos (POINT_TWO),
+    e clique sem arrasto (PINCH_CLICK) ao encostar o polegar no meio do indicador.
+3.  Tela de pre-marcacao das bordas limpa + Filtro One Euro nos 21 landmarks.
 
 Requer: pip install opencv-python mediapipe pyautogui
 """
@@ -449,7 +451,7 @@ def classify_gesture_with_hysteresis(
 
     pinch_ratio = safe_distance(hand[4], hand[8]) / hand_scale
 
-    # 1. PINCH clássico (ponta do polegar + ponta do indicador -> permite clique e drag)
+    # 1. PINCH clássico (ponta do polegar + ponta do indicador -> clique e drag)
     pinch_threshold = 0.31 if current_state == "PINCH" else 0.22
     if pinch_ratio < pinch_threshold:
         return "PINCH"
@@ -461,7 +463,6 @@ def classify_gesture_with_hysteresis(
         if current_state in ("PINCH_CLICK", "POINT_TWO") or not fingers["pinky"]:
             tips_together_ratio = safe_distance(hand[8], hand[12]) / hand_scale
             pips_together_ratio = safe_distance(hand[6], hand[10]) / hand_scale
-            # Segmento [6, 7] corresponde à falange média (metade do dedo indicador)
             thumb_to_mid_index = point_to_segment_distance(hand[4], hand[6], hand[7]) / hand_scale
 
             two_fingers_together = (
@@ -1012,33 +1013,88 @@ def safe_pyautogui_press(key: str) -> None:
 
 
 # ============================================================
-# GERENCIADOR DE CÂMERAS (BAIXA LATÊNCIA)
+# GERENCIADOR DE CÂMERAS (DETECÇÃO UNIVERSAL + AUTO-FAILOVER)
 # ============================================================
 
 class CameraManager:
-    def __init__(self, max_cameras: int = 5):
+    def __init__(self, max_cameras: int = 6):
         self.max_cameras = max_cameras
         self.current_index = 0
-        self.camera = None
-        self.backend = cv2.CAP_DSHOW if platform.system() == "Windows" else cv2.CAP_ANY
+        self.camera: Optional[cv2.VideoCapture] = None
+        if platform.system() == "Windows":
+            self.backends = [cv2.CAP_DSHOW, cv2.CAP_MSMF, cv2.CAP_ANY]
+        else:
+            self.backends = [cv2.CAP_ANY]
+        self.working_backends: Dict[int, int] = {}
         self.available_cameras = self._detect_cameras()
         self.camera_names = self._get_camera_names()
-        print(f"📹 Câmeras detectadas: {self.available_cameras}")
+        print(f"📹 Câmeras funcionais detectadas: {self.available_cameras}")
+
+    def _try_open_and_validate(self, index: int) -> Optional[cv2.VideoCapture]:
+        """
+        Tenta abrir o índice testando os backends disponíveis e exige
+        leitura real de pelo menos 1 frame válido (evita câmeras virtuais/IR).
+        """
+        candidates: List[int] = []
+        if index in self.working_backends:
+            candidates.append(self.working_backends[index])
+        for b in self.backends:
+            if b not in candidates:
+                candidates.append(b)
+
+        for backend in candidates:
+            cap = cv2.VideoCapture(index, backend)
+            if not cap.isOpened():
+                cap.release()
+                continue
+
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+
+            valid = False
+            for _ in range(6):
+                ret, frame = cap.read()
+                if ret and frame is not None and frame.size > 0:
+                    valid = True
+                    break
+                time.sleep(0.02)
+
+            if valid:
+                self.working_backends[index] = backend
+                return cap
+
+            cap.release()
+
+        return None
 
     def _detect_cameras(self) -> List[int]:
-        available = []
+        available: List[int] = []
         for i in range(self.max_cameras):
-            cap = cv2.VideoCapture(i, self.backend)
-            if cap.isOpened():
+            cap = self._try_open_and_validate(i)
+            if cap is not None:
                 available.append(i)
-                cap.release()
-        return available if available else [0]
+                # Mantém a primeira câmera funcional já aberta sem fechar/reabrir o driver
+                if self.camera is None:
+                    self.camera = cap
+                    self.current_index = i
+                else:
+                    cap.release()
+
+        if not available:
+            print("⚠️ Nenhuma webcam retornou imagem válida!")
+            print("   1. Feche apps usando a câmera (Zoom, Teams, Discord, OBS, navegador).")
+            print("   2. No Windows: Configurações > Privacidade e segurança > Câmera")
+            print("      e ative 'Permitir que aplicativos da área de trabalho acessem sua câmera'.")
+            return [0]
+
+        return available
 
     def _get_camera_names(self) -> Dict[int, str]:
         return {idx: f"Câmera {idx}" for idx in self.available_cameras}
 
     def get_camera(self) -> Optional[cv2.VideoCapture]:
-        if self.camera is None:
+        if self.camera is None or not self.camera.isOpened():
             self._open_camera(self.current_index)
         return self.camera
 
@@ -1046,26 +1102,40 @@ class CameraManager:
         if self.camera is not None:
             self.camera.release()
             self.camera = None
+            time.sleep(0.10)
 
-        self.camera = cv2.VideoCapture(index, self.backend)
-        self.camera.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-        self.camera.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-        self.camera.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
-        self.camera.set(cv2.CAP_PROP_FPS, 60)
-
-        if not self.camera.isOpened():
-            print(f"⚠️ Erro ao abrir câmera {index}")
+        cap = self._try_open_and_validate(index)
+        if cap is None:
+            print(f"⚠️ Erro ao abrir câmera {index} em todos os backends")
             return False
 
+        self.camera = cap
         self.current_index = index
         print(f"✓ Câmera ativa: {index} ({self.camera_names.get(index, 'Desconhecida')})")
         return True
 
     def switch_to_camera(self, index: int) -> bool:
         if index not in self.available_cameras:
-            print(f"⚠️ Câmera {index} não disponível. Disponíveis: {self.available_cameras}")
-            return False
+            # Re-escaneia caso uma webcam USB tenha sido plugada depois de iniciar
+            self.available_cameras = self._detect_cameras()
+            self.camera_names = self._get_camera_names()
+            if index not in self.available_cameras:
+                print(f"⚠️ Câmera {index} não disponível. Disponíveis: {self.available_cameras}")
+                return False
+        if self.camera is not None and self.current_index == index and self.camera.isOpened():
+            return True
         return self._open_camera(index)
+
+    def fallback_next_camera(self) -> bool:
+        """Alterna automaticamente para a próxima câmera funcional se a atual travar."""
+        self.available_cameras = self._detect_cameras()
+        self.camera_names = self._get_camera_names()
+        if self.camera is not None and self.camera.isOpened():
+            return True
+        for idx in self.available_cameras:
+            if self._open_camera(idx):
+                return True
+        return False
 
     def get_current_camera_name(self) -> str:
         return self.camera_names.get(self.current_index, f"Câmera {self.current_index}")
@@ -1280,13 +1350,19 @@ def reset_all_runtime_state(swipe_detectors, gesture_machines, pinch_controllers
 
 
 def main() -> None:
+    if not os.path.exists(MODEL_PATH):
+        print(f"✗ ERRO: Arquivo do modelo não encontrado: {MODEL_PATH}")
+        print("  Coloque o arquivo 'hand_landmarker.task' na mesma pasta deste script.")
+        return
+
     config_watcher = ConfigWatcher(CONFIG_PATH, interval=0.5)
     hotkeys = GlobalHotkeyPoller()
     toast = ToastBanner()
 
-    cam_manager = CameraManager(max_cameras=5)
-    if CONFIG["camera"] in cam_manager.available_cameras:
-        cam_manager.switch_to_camera(int(CONFIG["camera"]))
+    cam_manager = CameraManager(max_cameras=6)
+    saved_cam = int(CONFIG["camera"])
+    if saved_cam in cam_manager.available_cameras and saved_cam != cam_manager.current_index:
+        cam_manager.switch_to_camera(saved_cam)
 
     ghost_window = GhostWindow()
     ghost_window.setup()
@@ -1341,6 +1417,7 @@ def main() -> None:
     alt_tab_cooldown = 0.0
 
     frame_count = 0
+    consecutive_read_failures = 0
     last_debug = time.perf_counter()
     start_time_ms = int(time.perf_counter() * 1000)
     last_timestamp_ms = -1
@@ -1402,16 +1479,22 @@ def main() -> None:
 
                 camera = cam_manager.get_camera()
                 if camera is None:
-                    print("⚠️ Erro: Câmera não disponível")
-                    time.sleep(1)
+                    if not cam_manager.fallback_next_camera():
+                        time.sleep(0.5)
                     continue
 
                 success, frame = camera.read()
-                if not success:
-                    print("⚠ Falha na câmera...")
-                    time.sleep(0.05)
+                if not success or frame is None or frame.size == 0:
+                    consecutive_read_failures += 1
+                    if consecutive_read_failures >= 15:
+                        print("⚠️ Câmera atual parou de responder, buscando alternativa...")
+                        consecutive_read_failures = 0
+                        if cam_manager.fallback_next_camera():
+                            toast.show(f"Camera {cam_manager.current_index} ativa")
+                    time.sleep(0.03)
                     continue
 
+                consecutive_read_failures = 0
                 frame_count += 1
                 now = time.perf_counter()
 

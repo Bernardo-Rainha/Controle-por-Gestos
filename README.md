@@ -1,21 +1,26 @@
 # Controle por Gestos
 
-Sistema de controle do Windows por meio de reconhecimento de gestos com as mãos em tempo real, utilizando visão computacional com **OpenCV** e **MediaPipe**.
+Sistema de controle do cursor e de interações do Windows por meio de gestos das mãos, desenvolvido em Python utilizando OpenCV e MediaPipe.
 
-O projeto permite controlar o cursor, executar cliques, arrastar elementos, navegar por documentos e alternar entre janelas utilizando movimentos naturais das mãos.
+O projeto utiliza uma câmera para reconhecer movimentos e gestos em tempo real, permitindo controlar o mouse, executar cliques, arrastar elementos, rolar páginas, alternar janelas e realizar zoom sem a necessidade de dispositivos físicos de entrada.
 
-A aplicação utiliza uma janela de sobreposição (*overlay*) transparente, sempre no topo e com suporte a interação *click-through*, permitindo visualizar o reconhecimento dos gestos sem interferir diretamente na utilização do sistema.
+## Tecnologias utilizadas
 
----
+- **Python** — linguagem principal.
+- **OpenCV** — captura e processamento de imagens da câmera.
+- **MediaPipe** — detecção e rastreamento das mãos.
+- **PyAutoGUI** — controle do mouse e execução de ações.
+- **NumPy** — operações matemáticas e processamento de coordenadas.
+- **Win32 API** — gerenciamento da janela de sobreposição.
 
-## Requisitos
+## Instalação
 
-- Windows (recomendado para utilização completa dos atalhos globais e da janela transparente).
-- Python instalado.
-- Câmera conectada ao computador.
-- Arquivo de modelo `hand_landmarker.task` do MediaPipe.
+Clone o repositório:
 
-### Instalação
+```bash
+git clone https://github.com/Bernardo-Rainha/Controle-por-Gestos.git
+cd Controle-por-Gestos
+```
 
 Instale as dependências:
 
@@ -23,205 +28,153 @@ Instale as dependências:
 pip install opencv-python mediapipe pyautogui numpy
 ```
 
-Coloque o arquivo `hand_landmarker.task` na mesma pasta do script principal.
-
-Execute a aplicação:
+Execute o projeto:
 
 ```bash
 python tracker.py
 ```
 
-Na inicialização, o programa detecta as câmeras disponíveis e inicia automaticamente o processo de calibração das bordas.
+## Gestos disponíveis
 
----
+O sistema reconhece diferentes configurações das mãos para executar ações específicas.
 
-## Interface e Calibração
+### 1. POINT — Movimentação do cursor
 
-### Pré-marcação da área de interação
+Manter o dedo indicador estendido enquanto os demais permanecem recolhidos.
 
-Antes de utilizar os gestos, é necessário definir a região da câmera que será associada à área de trabalho do monitor (ROI — *Region of Interest*).
+- **Ação:** movimenta o cursor do mouse.
+- **Controle:** a posição do indicador determina a posição do cursor na tela.
 
-A calibração pode ser realizada de duas maneiras:
+### 2. PINCH — Clique e arraste
 
-- **Mouse:** arraste sobre a imagem para delimitar a área desejada.
-- **Gestos:** utilize uma pinça prolongada para marcar dois pontos que definem os limites da região.
+Aproximar a ponta do polegar da ponta do indicador.
 
-A interface apresenta três controles:
+- **Ação:** executa um clique após o tempo de reconhecimento.
+- **Arraste:** ao manter o gesto, pode iniciar uma operação de arrastar.
+- **Controle:** a posição do cursor é calculada pelo ponto médio entre polegar e indicador.
 
-| Controle | Função |
-|---|---|
-| `OK [ENTER]` | Confirma e salva a calibração. |
-| `PADRÃO [R]` | Restaura uma área proporcional à tela. |
-| `PROP [P]` | Ativa ou desativa a proporção da área de seleção. |
+O gesto utiliza dois tempos de reconhecimento:
+- `dwell_click`: tempo necessário para executar o clique.
+- `dwell_drag`: tempo necessário para iniciar o arraste.
 
-Pressionar `ESC` encerra a calibração sem salvar novas alterações, utilizando os valores existentes no `config.json`.
+### 3. PINCH_CLICK — Clique simples
 
-A região calibrada é salva automaticamente e pode ser modificada posteriormente.
+Estender os dedos indicador e médio, mantendo-os próximos, e encostar o polegar na região intermediária do indicador.
 
----
+- **Ação:** executa exclusivamente um clique simples.
+- **Arraste:** não permite iniciar operações de arrastar.
+- **Controle:** o cursor acompanha o ponto médio entre as pontas do indicador e do dedo médio.
 
-## Gestos
+Esse gesto funciona como uma alternativa ao `PINCH` convencional, permitindo selecionar elementos sem o risco de iniciar acidentalmente um arraste.
 
-O sistema reconhece até duas mãos simultaneamente.
+### 4. POINT_TWO — Movimentação alternativa
 
-- **Mão 1 (branca):** responsável pelos comandos executados no sistema operacional.
-- **Mão 2 (azul):** utilizada em interações combinadas de duas mãos.
+Manter os dedos indicador e médio estendidos e próximos, com o polegar afastado.
 
-### 1. Apontar com o indicador (`POINT`) — Mover o cursor
+- **Ação:** movimenta o cursor.
+- **Controle:** utiliza o ponto médio entre os dedos indicador e médio.
 
-Estender o dedo indicador permite controlar a posição do cursor.
+### 5. FIST — Rolagem
 
-O movimento é mapeado proporcionalmente à região de interação calibrada, considerando os parâmetros de velocidade e suavização.
+Fechar a mão, formando um punho.
 
-Uma trilha vermelha acompanha o movimento do cursor na sobreposição visual.
+- **Ação:** executa a rolagem vertical da página.
+- **Controle:** o movimento vertical da mão determina a direção e a intensidade da rolagem.
 
-### 2. Pinça (`PINCH`) — Clique e arrastar
+### 6. OPEN — Alternância de janelas
 
-Aproximar o indicador e o polegar inicia o reconhecimento da pinça.
+Manter as duas mãos abertas simultaneamente.
 
-O tempo de permanência determina a ação:
+- **Ação:** executa o comando `Alt + Tab`.
+- **Objetivo:** alternar entre janelas abertas no Windows.
 
-- **Pinça curta (`0,04s`):** executa um clique.
-- **Pinça prolongada (`0,35s`):** inicia o modo de arrastar (*Drag*).
+### 7. PINCH com duas mãos — Zoom
 
-Durante a pinça, um anel visual indica o progresso até a ativação do arraste. Ao separar os dedos, o botão do mouse é liberado.
+Executar o gesto de pinça com as duas mãos simultaneamente.
 
-O movimento da mão durante a pinça também permite posicionar o cursor.
+- **Ação:** controla o zoom.
+- **Controle:** a distância entre as mãos determina a aproximação ou o afastamento.
+- **Resultado:** permite ampliar ou reduzir o conteúdo compatível com o controle de zoom.
 
-### 3. Punho fechado (`FIST`) — Scroll
+## Calibração e configurações
 
-Fechar a mão estabelece uma âncora visual na posição inicial do punho.
+O sistema possui uma região de interação (ROI), utilizada para mapear os movimentos das mãos para a área de trabalho.
 
-A partir dela, movimentar a mão em diferentes direções executa:
+A calibração pode ser realizada por meio do mouse ou dos gestos disponíveis.
 
-- **Vertical:** rolagem para cima ou para baixo.
-- **Horizontal:** rolagem lateral.
-
-O sistema utiliza uma zona morta para evitar movimentos acidentais e ajusta a intensidade do scroll conforme o deslocamento da mão.
-
-### 4. Duas mãos abertas (`OPEN`) — Alternar janelas
-
-Manter as duas mãos abertas ativa o mecanismo de alternância de janelas do Windows (`Alt + Tab`).
-
-Com o mecanismo ativo:
-
-- Mover a mão principal para a direita avança entre as janelas.
-- Mover a mão principal para a esquerda retorna à janela anterior (`Alt + Shift + Tab`).
-- Baixar uma das mãos confirma a seleção e libera a tecla `Alt`.
-
-O sistema possui um intervalo de segurança entre as movimentações para evitar alternâncias excessivas.
-
-### 5. Duas pinças (`PINCH`) — Zoom
-
-Realizar uma pinça com cada mão ativa o controle de zoom.
-
-Aproximar ou afastar as mãos modifica o fator de escala, executando os atalhos:
-
-- `Ctrl + =` — Aumentar o zoom.
-- `Ctrl + -` — Diminuir o zoom.
-
-Um indicador visual apresenta a distância entre as mãos e o fator de zoom calculado em tempo real.
-
----
-
-## Atalhos de Teclado
-
-A aplicação utiliza atalhos globais no Windows, que funcionam mesmo quando a janela de sobreposição não está em foco.
+### Atalhos globais
 
 | Atalho | Função |
 |---|---|
-| `Alt + C` | Inicia novamente a calibração das bordas. |
-| `Alt + 1` até `Alt + 5` | Alterna entre as câmeras detectadas. |
-| `Alt + O` | Abre o arquivo `config.json`. |
-| `Alt + ESC` | Encerra a aplicação. |
+| `Alt + C` | Iniciar calibração |
+| `Alt + 1` até `Alt + 5` | Selecionar opções durante a calibração |
+| `Alt + O` | Abrir/alternar opções |
+| `Alt + ESC` | Encerrar o sistema |
 
-Quando a janela estiver em foco, também são disponibilizados atalhos locais:
+### Atalhos locais
 
 | Tecla | Função |
 |---|---|
-| `1` até `5` | Alterna entre câmeras. |
-| `C` | Inicia a calibração. |
-| `O` | Abre as configurações. |
-| `ESC` | Encerra a aplicação. |
+| `1` até `5` | Selecionar opções |
+| `C` | Iniciar calibração |
+| `O` | Abrir/alternar opções |
+| `ESC` | Encerrar |
 
-Também é possível interromper o programa utilizando `Ctrl + C` no terminal.
+### Parâmetros configuráveis
 
----
+O sistema utiliza configurações que permitem ajustar o comportamento do rastreamento e dos gestos.
 
-## Configurações (`config.json`)
+| Parâmetro | Descrição |
+|---|---|
+| `camera` | Índice da câmera utilizada |
+| `smoothening` | Suavização do movimento do cursor |
+| `cursor_speed` | Velocidade de movimentação |
+| `scroll_speed` | Intensidade da rolagem |
+| `dwell_click` | Tempo de reconhecimento do clique |
+| `dwell_drag` | Tempo necessário para iniciar o arraste |
+| `roi_x1` | Limite esquerdo da região de interação |
+| `roi_y1` | Limite superior da região de interação |
+| `roi_x2` | Limite direito da região de interação |
+| `roi_y2` | Limite inferior da região de interação |
 
-Na primeira execução, o programa cria automaticamente o arquivo `config.json` na mesma pasta do script.
+## Processamento e reconhecimento
 
-As configurações podem ser modificadas manualmente e são monitoradas em tempo real, sendo recarregadas automaticamente sem necessidade de reiniciar a aplicação.
+O reconhecimento dos gestos é realizado por meio do MediaPipe, que identifica os pontos de referência (landmarks) das mãos.
 
-### Configuração padrão
+O sistema utiliza diferentes mecanismos para melhorar a precisão e a estabilidade das interações:
 
-```json
-{
-  "camera": 0,
-  "smoothening": 2.0,
-  "cursor_speed": 1.0,
-  "scroll_speed": 500,
-  "dwell_click": 0.04,
-  "dwell_drag": 0.35,
-  "roi_x1": 0.20,
-  "roi_y1": 0.15,
-  "roi_x2": 0.80,
-  "roi_y2": 0.85
-}
-```
+- **Rastreamento de mãos:** identificação dos pontos de referência e acompanhamento das mãos.
+- **Classificação de gestos:** identificação das configurações dos dedos para reconhecer cada comando.
+- **Histerese:** evita mudanças excessivas entre estados de gestos.
+- **Filtro One Euro:** reduz oscilações e suaviza o movimento do cursor.
+- **Associação temporal:** auxilia na identificação e continuidade do rastreamento das mãos.
+- **Reconhecimento por tempo:** utiliza tempos de permanência para diferenciar cliques e arrastes.
 
-### Parâmetros
+A captura da câmera utiliza resolução de 640 × 360 pixels.
 
-| Parâmetro | Descrição | Padrão |
-|---|---|---|
-| `camera` | Índice da câmera selecionada. | `0` |
-| `smoothening` | Intensidade da suavização do cursor. Valores maiores reduzem tremores, mas aumentam a suavização do movimento. | `2.0` |
-| `cursor_speed` | Multiplicador da velocidade do cursor. | `1.0` |
-| `scroll_speed` | Intensidade do movimento de rolagem. | `500` |
-| `dwell_click` | Tempo de permanência da pinça para executar um clique (segundos). | `0.04` |
-| `dwell_drag` | Tempo de permanência da pinça para iniciar o arraste (segundos). | `0.35` |
-| `roi_x1` | Limite esquerdo da região calibrada. | `0.20` |
-| `roi_y1` | Limite superior da região calibrada. | `0.15` |
-| `roi_x2` | Limite direito da região calibrada. | `0.80` |
-| `roi_y2` | Limite inferior da região calibrada. | `0.85` |
+## Interface e janela de sobreposição
 
-Os parâmetros `roi_x1`, `roi_y1`, `roi_x2` e `roi_y2` representam coordenadas normalizadas, variando de `0.0` a `1.0`.
+O projeto utiliza uma janela transparente de sobreposição (*overlay*), desenvolvida com Win32 API.
 
-A alteração desses valores permite ajustar manualmente a região de interação.
+Essa janela permite exibir informações do sistema sem interferir diretamente na utilização de outros aplicativos.
 
----
+Entre suas características estão:
 
-## Processamento e Estabilização
+- Transparência e sobreposição sobre outras janelas.
+- Interação com a área de trabalho sem bloquear os cliques do mouse.
+- Comportamento de janela sempre visível (*Always on Top*).
+- Tratamento de alternância de janelas para evitar interferências durante o uso de `Alt + Tab`.
 
-Para melhorar a precisão e reduzir oscilações durante o reconhecimento, o sistema utiliza diferentes mecanismos de processamento:
+## Segurança e encerramento
 
-- **MediaPipe Hand Landmarker:** identifica até duas mãos e seus 21 pontos de referência (*landmarks*).
-- **Filtro One Euro:** suaviza os movimentos dos pontos da mão de maneira adaptativa, reduzindo tremores sem introduzir atrasos excessivos.
-- **Histerese individual dos dedos:** utiliza limites diferentes para reconhecer a extensão e o recolhimento dos dedos, evitando alternâncias involuntárias de estados.
-- **Máquina de estados anti-flicker:** exige um período mínimo de estabilidade antes de confirmar mudanças entre gestos.
-- **Associação temporal das mãos:** utiliza a posição dos punhos para manter a identificação das mãos entre os quadros.
-- **Captura de baixa latência:** utiliza configurações específicas de captura de vídeo, com buffer reduzido e processamento de inferência em resolução de 640 × 360.
+O sistema possui mecanismos para evitar que entradas permaneçam pressionadas após a interrupção do rastreamento ou o encerramento da aplicação.
 
----
+Ao finalizar, o programa realiza a liberação dos estados de mouse e teclado e encerra os recursos utilizados pela câmera e pelo OpenCV.
 
-## Segurança e Encerramento
+## Objetivo do projeto
 
-O sistema possui mecanismos de proteção para evitar que ações permaneçam ativadas indevidamente após interrupções.
+O objetivo é desenvolver uma ferramenta de interação por gestos que permita controlar o computador de maneira intuitiva, utilizando apenas uma câmera convencional.
 
-Ao encerrar a aplicação, seja normalmente, por `Ctrl + C` ou por uma exceção inesperada, são executadas rotinas de liberação que garantem:
+Além da movimentação do cursor, o projeto busca oferecer um conjunto funcional de comandos que possibilite navegar, selecionar, interagir e controlar conteúdos digitais sem depender dos dispositivos tradicionais de entrada.
 
-- Liberação das teclas `Alt`, `Shift` e `Ctrl`.
-- Liberação do botão do mouse.
-- Encerramento da captura da câmera.
-- Destruição das janelas do OpenCV.
-- Liberação dos recursos utilizados pelo programa.
-
----
-
-## Observações
-
-- O modo de janela transparente, sempre no topo e *click-through* utiliza APIs nativas do Windows (`user32`).
-- Em outros sistemas operacionais, a visualização utiliza uma janela convencional do OpenCV, e os atalhos globais específicos do Windows não estarão disponíveis.
-- A sobreposição visual apresenta os pontos identificados das mãos, os gestos reconhecidos, a região calibrada, o rastro do cursor, as indicações de scroll, os indicadores de clique e arraste e o estado das interações.
-- A calibração inicial é necessária para estabelecer a correspondência entre a posição da mão e a área de trabalho.
+A proposta é evoluir para uma ferramenta profissional de apresentação e controle por gestos, com foco em acessibilidade, praticidade e interação natural.
