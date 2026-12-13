@@ -13,7 +13,6 @@ O sistema opera através de uma **janela fantasma** (*overlay* transparente, *cl
    ```bash
    pip install opencv-python mediapipe pyautogui pystray pillow
 
-```
 
 2. Certifique-se de que o arquivo de modelo **`hand_landmarker.task`** do MediaPipe esteja na mesma pasta do script.
 3. Execute o script principal para iniciar.
@@ -107,13 +106,3 @@ Na primeira execução, o script cria automaticamente o arquivo `config.json` na
 
 * O modo de janela transparente *click-through* utiliza APIs nativas do **Windows** (`user32`). Em outros sistemas operacionais, a visualização é exibida em uma janela comum do OpenCV.
 * A sobreposição visual serve como retorno em tempo real para posicionamento, zona morta do scroll, progresso de clique/arraste e estado de pausa.
-
-```
-
-<ElicitationsGroup message="Se quiser complementar a documentação ou o projeto:">
-  <Elicitation label="Adicionar seção de solução de problemas (Troubleshooting) ao README" query="Adicione uma seção de solução de problemas (Troubleshooting) ao README cobrindo falhas de câmera, modelo hand_landmarker.task ausente e permissões do PyAutoGUI no Windows."/>
-  <Elicitation label="Gerar arquivo requirements.txt para o projeto" query="Crie um arquivo requirements.txt enxuto e organizado com todas as dependências necessárias para rodar o projeto de controle por gestos."/>
-  <Elicitation label="Adicionar opção de editar config.json direto pela bandeja" query="Adicione um item 'Abrir configurações (config.json)' no menu do ícone da bandeja do sistema do código Python."/>
-</ElicitationsGroup>
-
-```
