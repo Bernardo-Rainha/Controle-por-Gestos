@@ -1,180 +1,157 @@
-# Controle por Gestos
+# Sistema de Reconhecimento de Gestos v3.6
 
-Sistema de controle do cursor e de interações do Windows por meio de gestos das mãos, desenvolvido em Python utilizando OpenCV e MediaPipe.
+Sistema de controle de computador por gestos das mãos usando webcam, MediaPipe e OpenCV. Permite controlar o cursor, clicar, arrastar, rolar páginas, trocar janelas (Alt+Tab), navegar em slides com setas e dar zoom — tudo sem tocar no mouse ou teclado.
 
-O projeto utiliza uma câmera para reconhecer movimentos e gestos em tempo real, permitindo controlar o mouse, executar cliques, arrastar elementos, rolar páginas, alternar janelas e realizar zoom sem a necessidade de dispositivos físicos de entrada.
+---
 
-## Tecnologias utilizadas
+## 📋 Requisitos
 
-- **Python** — linguagem principal.
-- **OpenCV** — captura e processamento de imagens da câmera.
-- **MediaPipe** — detecção e rastreamento das mãos.
-- **PyAutoGUI** — controle do mouse e execução de ações.
-- **NumPy** — operações matemáticas e processamento de coordenadas.
-- **Win32 API** — gerenciamento da janela de sobreposição.
-
-## Instalação
-
-Clone o repositório:
-
-```bash
-git clone https://github.com/Bernardo-Rainha/Controle-por-Gestos.git
-cd Controle-por-Gestos
 ```
-
-Instale as dependências:
-
-```bash
 pip install opencv-python mediapipe pyautogui numpy
 ```
 
-Execute o projeto:
+**Arquivo do modelo (obrigatório):**
+Baixe o `hand_landmarker.task` do [MediaPipe Solutions](https://developers.google.com/mediapipe/solutions/vision/hand_landmarker) e coloque na mesma pasta do script.
+
+**Sistema operacional:** Windows (recursos avançados como janela fantasma e hotkeys globais são otimizados para Windows; funciona parcialmente em Linux/Mac).
+
+---
+
+## 🚀 Como usar
 
 ```bash
-python tracker.py
+python gesture_recognition.py
 ```
 
-## Gestos disponíveis
+Na primeira execução, o sistema abre automaticamente o **modo de calibração de bordas**:
 
-O sistema reconhece diferentes configurações das mãos para executar ações específicas.
+1. **Arraste o mouse** para desenhar o retângulo proporcional à tela (área de controle do cursor)
+2. Ou use **pinch** (polegar + indicador juntos por 0.65s) em dois pontos para definir as bordas
+3. Pressione **ENTER** ou clique em **OK** para confirmar
+4. Pressione **ESC** para usar as bordas padrão
 
-### 1. POINT — Movimentação do cursor
+---
 
-Manter o dedo indicador estendido enquanto os demais permanecem recolhidos.
+## 🖐️ Gestos disponíveis
 
-- **Ação:** movimenta o cursor do mouse.
-- **Controle:** a posição do indicador determina a posição do cursor na tela.
+### Controle do cursor (mão direita por padrão)
 
-### 2. PINCH — Clique e arraste
+| Gesto | Descrição | Ação |
+|-------|-----------|------|
+| ☝️ **POINT** | Apenas indicador estendido | Move o cursor |
+| ✌️ **POINT_TWO** | Indicador + médio juntos | Move o cursor (mais estável) |
+| 🤏 **PINCH** | Polegar toca indicador | Segura = arrasta; clique rápido = clique esquerdo |
+| 🤏 **PINCH_CLICK** | Polegar toca base do indicador | Apenas clique (sem arrastar) |
 
-Aproximar a ponta do polegar da ponta do indicador.
+### Navegação e atalhos
 
-- **Ação:** executa um clique após o tempo de reconhecimento.
-- **Arraste:** ao manter o gesto, pode iniciar uma operação de arrastar.
-- **Controle:** a posição do cursor é calculada pelo ponto médio entre polegar e indicador.
+| Gesto | Ação |
+|-------|------|
+| 🖐️ **OPEN_ALIGNED** (palma fechada) | Deslizar palma = setas do teclado (←→↑↓) — ideal para slides |
+| 🖐️ **OPEN_SPREAD** (palma aberta) | Combinada com punho na outra mão = scroll joystick |
+| ✊ **FIST** | Punho = modo scroll (com palma aberta na outra mão) |
+| 🤲 **OPEN_SPREAD × 2** | Duas palmas abertas = **Alt+Tab**: afaste as mãos para avançar, aproxime para voltar |
+| 🤏🤏 **PINCH × 2** | Dois pinches = zoom (Ctrl + / Ctrl -) |
 
-O gesto utiliza dois tempos de reconhecimento:
-- `dwell_click`: tempo necessário para executar o clique.
-- `dwell_drag`: tempo necessário para iniciar o arraste.
+### Scroll joystick (duas mãos)
 
-### 3. PINCH_CLICK — Clique simples
+1. Faça **FIST** com uma mão e **OPEN_SPREAD** com a outra
+2. Mova o punho para cima/baixo (scroll vertical) ou esquerda/direita (scroll horizontal)
+3. A palma aberta ativa o modo; o punho controla direção e velocidade
 
-Estender os dedos indicador e médio, mantendo-os próximos, e encostar o polegar na região intermediária do indicador.
+---
 
-- **Ação:** executa exclusivamente um clique simples.
-- **Arraste:** não permite iniciar operações de arrastar.
-- **Controle:** o cursor acompanha o ponto médio entre as pontas do indicador e do dedo médio.
+## ⚙️ Configuração (`config.json`)
 
-Esse gesto funciona como uma alternativa ao `PINCH` convencional, permitindo selecionar elementos sem o risco de iniciar acidentalmente um arraste.
+O arquivo é criado automaticamente e recarregado em tempo real (hot-reload a cada 0.5s):
 
-### 4. POINT_TWO — Movimentação alternativa
-
-Manter os dedos indicador e médio estendidos e próximos, com o polegar afastado.
-
-- **Ação:** movimenta o cursor.
-- **Controle:** utiliza o ponto médio entre os dedos indicador e médio.
-
-### 5. FIST — Rolagem
-
-Fechar a mão, formando um punho.
-
-- **Ação:** executa a rolagem vertical da página.
-- **Controle:** o movimento vertical da mão determina a direção e a intensidade da rolagem.
-
-### 6. OPEN — Alternância de janelas
-
-Manter as duas mãos abertas simultaneamente.
-
-- **Ação:** executa o comando `Alt + Tab`.
-- **Objetivo:** alternar entre janelas abertas no Windows.
-
-### 7. PINCH com duas mãos — Zoom
-
-Executar o gesto de pinça com as duas mãos simultaneamente.
-
-- **Ação:** controla o zoom.
-- **Controle:** a distância entre as mãos determina a aproximação ou o afastamento.
-- **Resultado:** permite ampliar ou reduzir o conteúdo compatível com o controle de zoom.
-
-## Calibração e configurações
-
-O sistema possui uma região de interação (ROI), utilizada para mapear os movimentos das mãos para a área de trabalho.
-
-A calibração pode ser realizada por meio do mouse ou dos gestos disponíveis.
-
-### Atalhos globais
-
-| Atalho | Função |
-|---|---|
-| `Alt + C` | Iniciar calibração |
-| `Alt + 1` até `Alt + 5` | Selecionar opções durante a calibração |
-| `Alt + O` | Abrir/alternar opções |
-| `Alt + ESC` | Encerrar o sistema |
-
-### Atalhos locais
-
-| Tecla | Função |
-|---|---|
-| `1` até `5` | Selecionar opções |
-| `C` | Iniciar calibração |
-| `O` | Abrir/alternar opções |
-| `ESC` | Encerrar |
-
-### Parâmetros configuráveis
-
-O sistema utiliza configurações que permitem ajustar o comportamento do rastreamento e dos gestos.
+```json
+{
+  "camera": 0,
+  "smoothening": 2.0,
+  "cursor_speed": 1.0,
+  "scroll_speed": 500,
+  "dwell_click": 0.04,
+  "dwell_drag": 0.35,
+  "roi_x1": 0.20,
+  "roi_y1": 0.15,
+  "roi_x2": 0.80,
+  "roi_y2": 0.85
+}
+```
 
 | Parâmetro | Descrição |
-|---|---|
-| `camera` | Índice da câmera utilizada |
-| `smoothening` | Suavização do movimento do cursor |
-| `cursor_speed` | Velocidade de movimentação |
-| `scroll_speed` | Intensidade da rolagem |
-| `dwell_click` | Tempo de reconhecimento do clique |
-| `dwell_drag` | Tempo necessário para iniciar o arraste |
-| `roi_x1` | Limite esquerdo da região de interação |
-| `roi_y1` | Limite superior da região de interação |
-| `roi_x2` | Limite direito da região de interação |
-| `roi_y2` | Limite inferior da região de interação |
+|-----------|-----------|
+| `camera` | Índice da câmera (0, 1, 2...) |
+| `smoothening` | Suavização do cursor (maior = mais liso, mais lento) |
+| `cursor_speed` | Multiplicador de velocidade do cursor |
+| `scroll_speed` | Velocidade do scroll |
+| `dwell_click` | Tempo (s) segurando pinch para clicar |
+| `dwell_drag` | Tempo (s) segurando pinch para iniciar arrasto |
+| `roi_x1, roi_y1, roi_x2, roi_y2` | Bordas proporcionais da área de controle (0.0 a 1.0) |
 
-## Processamento e reconhecimento
+---
 
-O reconhecimento dos gestos é realizado por meio do MediaPipe, que identifica os pontos de referência (landmarks) das mãos.
+## ⌨️ Atalhos globais (funcionam com a janela em segundo plano)
 
-O sistema utiliza diferentes mecanismos para melhorar a precisão e a estabilidade das interações:
+| Atalho | Ação |
+|--------|------|
+| **Alt + C** | Recalibrar bordas |
+| **Alt + 1 a 5** | Trocar de câmera |
+| **Alt + O** | Abrir `config.json` no editor |
+| **Alt + ESC** | Sair do programa |
 
-- **Rastreamento de mãos:** identificação dos pontos de referência e acompanhamento das mãos.
-- **Classificação de gestos:** identificação das configurações dos dedos para reconhecer cada comando.
-- **Histerese:** evita mudanças excessivas entre estados de gestos.
-- **Filtro One Euro:** reduz oscilações e suaviza o movimento do cursor.
-- **Associação temporal:** auxilia na identificação e continuidade do rastreamento das mãos.
-- **Reconhecimento por tempo:** utiliza tempos de permanência para diferenciar cliques e arrastes.
+---
 
-A captura da câmera utiliza resolução de 640 × 360 pixels.
+## 🪟 Janela fantasma
 
-## Interface e janela de sobreposição
+- A janela de preview fica **sempre no topo**, semi-transparente e **não intercepta cliques** do mouse
+- Durante a calibração, a janela fica interativa (recebe cliques)
+- O foco do teclado é automaticamente passado para o aplicativo em segundo plano
 
-O projeto utiliza uma janela transparente de sobreposição (*overlay*), desenvolvida com Win32 API.
+---
 
-Essa janela permite exibir informações do sistema sem interferir diretamente na utilização de outros aplicativos.
+## 🛡️ Segurança
 
-Entre suas características estão:
+- **Crash-safe**: se o script travar, todas as teclas (Alt, Shift, Ctrl) e o botão do mouse são liberados automaticamente
+- **Filtro One Euro**: estabiliza os landmarks sem atraso perceptível
+- **Máquina de estados com histerese**: evita oscilação entre gestos similares
+- **Cooldowns**: previne múltiplos disparos acidentais de setas ou Alt+Tab
 
-- Transparência e sobreposição sobre outras janelas.
-- Interação com a área de trabalho sem bloquear os cliques do mouse.
-- Comportamento de janela sempre visível (*Always on Top*).
-- Tratamento de alternância de janelas para evitar interferências durante o uso de `Alt + Tab`.
+---
 
-## Segurança e encerramento
+## 🐛 Solução de problemas
 
-O sistema possui mecanismos para evitar que entradas permaneçam pressionadas após a interrupção do rastreamento ou o encerramento da aplicação.
+| Problema | Solução |
+|----------|---------|
+| Câmera não abre | Feche apps usando a câmera (Zoom, Teams, Discord, OBS). No Windows: Configurações → Privacidade → Câmera → permitir apps desktop |
+| Gestos não reconhecidos | Ajuste a iluminação; evite fundo muito complexo; recalibre as bordas |
+| Cursor tremendo | Aumente `smoothening` no `config.json` |
+| Cursor lento | Aumente `cursor_speed` |
+| Scroll muito rápido/lento | Ajuste `scroll_speed` |
 
-Ao finalizar, o programa realiza a liberação dos estados de mouse e teclado e encerra os recursos utilizados pela câmera e pelo OpenCV.
+---
 
-## Objetivo do projeto
+## 📁 Estrutura do projeto
 
-O objetivo é desenvolver uma ferramenta de interação por gestos que permita controlar o computador de maneira intuitiva, utilizando apenas uma câmera convencional.
+```
+📂 gesture-recognition/
+├── gesture_recognition.py   # Script principal
+├── hand_landmarker.task     # Modelo MediaPipe (baixar separadamente)
+└── config.json              # Configurações (gerado automaticamente)
+```
 
-Além da movimentação do cursor, o projeto busca oferecer um conjunto funcional de comandos que possibilite navegar, selecionar, interagir e controlar conteúdos digitais sem depender dos dispositivos tradicionais de entrada.
+---
 
-A proposta é evoluir para uma ferramenta profissional de apresentação e controle por gestos, com foco em acessibilidade, praticidade e interação natural.
+## 📝 Notas técnicas
+
+- **Detecção**: MediaPipe Hand Landmarker (21 landmarks por mão, até 2 mãos)
+- **Filtragem**: Filtro One Euro por landmark (x, y independentes)
+- **Classificação**: Histerese dupla por dedo + máquina de estados temporal
+- **Atribuição de mãos**: Tracking por proximidade do pulso entre frames
+- **Setas**: Detector de direção com análise de trajetória (velocidade + consistência)
+- **Alt+Tab**: Âncora de distância relativa entre palmas, com threshold de 0.42× escala da mão
+
+---
+
+**Versão:** 3.6 | **Licença:** Uso livre para projetos pessoais e educacionais

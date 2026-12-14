@@ -1,0 +1,12 @@
+{
+  "camera": 1,
+  "smoothening": 2.0,
+  "cursor_speed": 1.0,
+  "scroll_speed": 500,
+  "dwell_click": 0.04,
+  "dwell_drag": 0.35,
+  "roi_x1": 0.2,
+  "roi_y1": 0.15,
+  "roi_x2": 0.8,
+  "roi_y2": 0.85
+}

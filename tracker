@@ -1,15 +1,16 @@
 # -*- coding: utf-8 -*-
 """
-Sistema de Reconhecimento de Gestos - Versao "Produto" (v2.9 - Warm-up Real de Camera)
+Sistema de Reconhecimento de Gestos - Versao "Produto" (v3.6 - Alt+Tab por Distancia entre Maos)
 -----------------------------------------------------------------------------------------------
 Novidades desta versao:
-1.  Warm-up ativo de camera (ate 2.2s) com confirmacao de frames consecutivos:
-    - Mantem a leitura ativa ate o sensor fisico acordar e estabilizar (evita o LED
-      acender e apagar sem abrir imagem em notebooks de terceiros).
-    - Abre primeiro na resolucao nativa e so aplica 1280x720 se o driver aceitar.
-2.  Cursor com indicador sozinho (POINT) ou indicador + medio juntos (POINT_TWO),
-    e clique sem arrasto (PINCH_CLICK) ao encostar o polegar no meio do indicador.
-3.  Tela de pre-marcacao das bordas limpa + Filtro One Euro nos 21 landmarks.
+1.  Troca de janelas (Alt+Tab) controlada pela distancia entre as duas maos abertas (OPEN_SPREAD):
+    - Abrir as duas maos: segura Alt e pressiona Tab
+    - Afastar as maos: avanca janela (Tab)
+    - Aproximar as maos: volta janela (Shift+Tab)
+    - Fechar ou baixar uma das maos: solta Alt e confirma a selecao
+2.  Scroll estilo joystick com duas maos (FIST + Palma Aberta).
+3.  Identificacao da PALMA (FECHADA) (OPEN_ALIGNED) estabilizada para passagem rapida de slides.
+4.  PINCH, PINCH_CLICK, POINT_TWO e POINT mantidos nos limiares originais.
 
 Requer: pip install opencv-python mediapipe pyautogui
 """
@@ -391,6 +392,15 @@ def safe_angle(a: Landmark, b: Landmark, c: Landmark) -> float:
         return 0.0
 
 
+def _vector_angle_deg(v1: Tuple[float, float], v2: Tuple[float, float]) -> float:
+    mag1 = math.hypot(v1[0], v1[1])
+    mag2 = math.hypot(v2[0], v2[1])
+    if mag1 <= 1e-9 or mag2 <= 1e-9:
+        return 0.0
+    cos_theta = max(-1.0, min(1.0, (v1[0] * v2[0] + v1[1] * v2[1]) / (mag1 * mag2)))
+    return math.degrees(math.acos(cos_theta))
+
+
 def finger_extended_hysteresis(
     hand: HandLandmarks,
     mcp: int,
@@ -409,9 +419,9 @@ def finger_extended_hysteresis(
         dip_angle = safe_angle(hand[pip], hand[dip], hand[tip])
 
         if was_extended:
-            return (dist_tip > dist_pip * 1.03) and (pip_angle > 122.0 and dip_angle > 120.0)
+            return (dist_tip > dist_pip * 1.02) and (pip_angle > 118.0 and dip_angle > 116.0)
         else:
-            return (dist_tip > dist_pip * 1.13) and (pip_angle > 142.0 and dip_angle > 138.0)
+            return (dist_tip > dist_pip * 1.12) and (pip_angle > 140.0 and dip_angle > 136.0)
     except (IndexError, TypeError):
         return False
 
@@ -436,12 +446,50 @@ def get_perspective_safe_hand_scale(hand: HandLandmarks) -> float:
     return max(palm_len, palm_wid)
 
 
+def classify_open_palm_type(hand: HandLandmarks, current_state: str) -> str:
+    """
+    Diferencia palma aberta com dedos espalhados ('OPEN_SPREAD')
+    de palma fechada / dedos alinhados ('OPEN_ALIGNED'),
+    com histerese forte para nao oscilar durante o movimento de slide.
+    """
+    mcp_span = (
+        safe_distance(hand[5], hand[9])
+        + safe_distance(hand[9], hand[13])
+        + safe_distance(hand[13], hand[17])
+    )
+    if mcp_span <= 1e-6:
+        return "OPEN_ALIGNED"
+
+    tip_8_12 = safe_distance(hand[8], hand[12])
+    tip_12_16 = safe_distance(hand[12], hand[16])
+    tip_16_20 = safe_distance(hand[16], hand[20])
+    tip_span = tip_8_12 + tip_12_16 + tip_16_20
+    spread_ratio = tip_span / mcp_span
+
+    hand_scale = max(get_perspective_safe_hand_scale(hand), 1e-6)
+    max_tip_gap = max(tip_8_12, tip_12_16, tip_16_20) / hand_scale
+
+    finger_pairs = [(5, 8), (9, 12), (13, 16), (17, 20)]
+    vectors = [(hand[tip].x - hand[mcp].x, hand[tip].y - hand[mcp].y) for mcp, tip in finger_pairs]
+    adj_angles = [_vector_angle_deg(vectors[k], vectors[k + 1]) for k in range(3)]
+    avg_angle = sum(adj_angles) / 3.0
+
+    if current_state == "OPEN_ALIGNED":
+        is_spread = (spread_ratio > 1.75 and avg_angle > 14.5) or (max_tip_gap > 0.45)
+    elif current_state == "OPEN_SPREAD":
+        is_spread = (spread_ratio > 1.50) or (avg_angle > 11.5) or (max_tip_gap > 0.37)
+    else:
+        is_spread = (spread_ratio > 1.65 and avg_angle > 13.0) or (max_tip_gap > 0.41)
+
+    return "OPEN_SPREAD" if is_spread else "OPEN_ALIGNED"
+
+
 def classify_gesture_with_hysteresis(
     hand: HandLandmarks,
     fingers: Dict[str, bool],
     current_state: str
 ) -> str:
-    if len(hand) <= 17:
+    if len(hand) <= 20:
         return "UNKNOWN"
 
     hand_scale = get_perspective_safe_hand_scale(hand)
@@ -450,12 +498,12 @@ def classify_gesture_with_hysteresis(
 
     pinch_ratio = safe_distance(hand[4], hand[8]) / hand_scale
 
-    # 1. PINCH clássico (ponta do polegar + ponta do indicador -> clique e drag)
+    # 1. PINCH clássico original (ponta do polegar + ponta do indicador -> clique e drag)
     pinch_threshold = 0.31 if current_state == "PINCH" else 0.22
     if pinch_ratio < pinch_threshold:
         return "PINCH"
 
-    # 2. Indicador + médio esticados e juntos:
+    # 2. Indicador + médio esticados e juntos (limiares originais):
     #    - Polegar encostando no meio do indicador -> PINCH_CLICK (apenas clique, sem drag)
     #    - Polegar afastado -> POINT_TWO (cursor acompanha os dois dedos juntos)
     if fingers["index"] and fingers["middle"] and not fingers["ring"]:
@@ -477,20 +525,27 @@ def classify_gesture_with_hysteresis(
                 return "POINT_TWO"
 
     ext_count = sum(1 for is_ext in fingers.values() if is_ext)
+    avg_tip_to_wrist = (
+        safe_distance(hand[0], hand[8])
+        + safe_distance(hand[0], hand[12])
+        + safe_distance(hand[0], hand[16])
+        + safe_distance(hand[0], hand[20])
+    ) / (4.0 * hand_scale)
 
-    # 3. FIST (punho fechado)
+    # 3. FIST (punho fechado -> scroll joystick quando combinado com palma aberta na outra mão)
     if current_state == "FIST":
-        if ext_count <= 1 and pinch_ratio > 0.26:
+        if (ext_count <= 1 or avg_tip_to_wrist < 1.15) and pinch_ratio > 0.25:
             return "FIST"
-    elif ext_count == 0 and pinch_ratio > 0.24:
+    elif (ext_count == 0 or (ext_count <= 1 and avg_tip_to_wrist < 1.05)) and pinch_ratio > 0.24:
         return "FIST"
 
-    # 4. OPEN (mão aberta)
-    if current_state == "OPEN":
-        if ext_count >= 3:
-            return "OPEN"
-    elif ext_count == 4:
-        return "OPEN"
+    # 4. Palma aberta vs palma fechada/alinhada (aceita tambem 3 dedos principais se o minimo inclinar)
+    three_main_extended = fingers["index"] and fingers["middle"] and fingers["ring"]
+    if current_state in ("OPEN_SPREAD", "OPEN_ALIGNED"):
+        if ext_count >= 3 or (fingers["index"] and fingers["middle"] and avg_tip_to_wrist > 1.45):
+            return classify_open_palm_type(hand, current_state)
+    elif ext_count == 4 or three_main_extended:
+        return classify_open_palm_type(hand, current_state)
 
     # 5. POINT (apontar com apenas o indicador)
     if fingers["index"] and not fingers["middle"] and not fingers["ring"]:
@@ -501,44 +556,102 @@ def classify_gesture_with_hysteresis(
 
 
 # ============================================================
-# DETECTORES E MÁQUINA DE ESTADOS ANTI-FLICKER
+# DETECTOR DE SETAS DO TECLADO COM A PALMA FECHADA (OPEN_ALIGNED)
 # ============================================================
 
-class SafeSwipeDetector:
+class AlignedPalmArrowDetector:
+    """
+    Converte o movimento da palma com dedos alinhados (OPEN_ALIGNED)
+    nas 4 setas do teclado com alta tolerancia a micro-oscilacoes:
+    - Direita  -> 'left'  (Seta Esquerda / slide anterior)
+    - Esquerda -> 'right' (Seta Direita  / proximo slide)
+    - Cima     -> 'up'    (Seta Cima)
+    - Baixo    -> 'down'  (Seta Baixo)
+    """
+
     def __init__(self):
-        self.positions: deque = deque(maxlen=20)
+        self.positions: deque = deque(maxlen=28)
+        self.aligned_since: Optional[float] = None
+        self.last_active_time: float = 0.0
         self.cooldown_until: float = 0.0
 
-    def update(self, x: float, y: float, now: float) -> Optional[str]:
+    def notify_inactive(self, now: float) -> None:
+        """So limpa a trajetoria se o gesto sair de PALMA (FECHADA) por mais de 140ms."""
+        if self.aligned_since is not None and (now - self.last_active_time) > 0.14:
+            self.reset()
+
+    def update(self, x: float, y: float, hand_scale: float, now: float) -> Optional[str]:
         try:
-            self.positions.append((x, y, now))
+            self.last_active_time = now
+
             if now < self.cooldown_until:
+                self.positions.clear()
+                self.aligned_since = None
                 return None
-            if len(self.positions) < 5:
+
+            if self.aligned_since is None:
+                self.aligned_since = now
+                self.positions.clear()
+                self.positions.append((x, y, now))
                 return None
+
+            self.positions.append((x, y, now))
+            while len(self.positions) > 2 and (now - self.positions[0][2]) > 0.55:
+                self.positions.popleft()
+
+            # Estabilizacao curta de 40ms para resposta imediata
+            if (now - self.aligned_since) < 0.04 or len(self.positions) < 3:
+                return None
+
             x0, y0, t0 = self.positions[0]
             dx = x - x0
             dy = y - y0
             dt = now - t0
-            if dt <= 0.0 or dt > 0.7:
-                if dt > 0.7:
-                    self.positions.popleft()
+            if dt <= 0.03:
                 return None
-            if abs(dx) <= 2.0 * abs(dy) or abs(dx) < 0.35:
+
+            # Curso curto e natural (~38% da escala da mao)
+            min_drag = max(0.052, min(0.10, hand_scale * 0.38))
+            abs_dx, abs_dy = abs(dx), abs(dy)
+
+            # Predominancia de 1.55x permite movimentos levemente diagonais
+            if abs_dx >= min_drag and abs_dx > 1.55 * abs_dy:
+                axis = 0
+                delta = dx
+                arrow_key = "left" if dx > 0 else "right"
+            elif abs_dy >= min_drag and abs_dy > 1.55 * abs_dx:
+                axis = 1
+                delta = dy
+                arrow_key = "down" if dy > 0 else "up"
+            else:
                 return None
-            velocity = math.hypot(dx, dy) / dt
-            if velocity < 0.85:
+
+            direction = 1.0 if delta > 0 else -1.0
+            consistent_steps = 0
+            total_steps = 0
+            for idx in range(1, len(self.positions)):
+                step_d = self.positions[idx][axis] - self.positions[idx - 1][axis]
+                if abs(step_d) > 1e-4:
+                    total_steps += 1
+                    if (step_d * direction) > 0:
+                        consistent_steps += 1
+            if total_steps < 2 or (consistent_steps / total_steps) < 0.65:
                 return None
-            gesture = "SWIPE RIGHT" if dx > 0 else "SWIPE LEFT"
-            self.cooldown_until = now + 0.5
+
+            vel = abs(delta) / dt
+            if vel < 0.20 or vel > 4.50:
+                return None
+
+            self.cooldown_until = now + 0.42
             self.positions.clear()
-            return gesture
+            self.aligned_since = None
+            return arrow_key
         except Exception:
             return None
 
     def reset(self) -> None:
         self.positions.clear()
-        self.cooldown_until = 0.0
+        self.aligned_since = None
 
 
 class SafeGestureStateMachine:
@@ -929,8 +1042,47 @@ def draw_active_roi_guides(frame: Frame) -> None:
 
 
 # ============================================================
-# PyAutoGUI SEGURO
+# PyAutoGUI + SETAS WIN32 COM SCAN CODE ESTENDIDO
 # ============================================================
+
+_ARROW_VK_MAP: Dict[str, int] = {
+    "left": 0x25,
+    "up": 0x26,
+    "right": 0x27,
+    "down": 0x28,
+}
+
+
+def safe_press_arrow_key(direction: str, ghost_window: Optional["GhostWindow"] = None) -> None:
+    """
+    Envia as setas do teclado (left, right, up, down) garantindo que o foco
+    esteja no aplicativo de fundo e usando KEYEVENTF_EXTENDEDKEY no Windows.
+    """
+    if ghost_window is not None:
+        ghost_window.yield_focus_to_background()
+
+    if platform.system() == "Windows" and direction in _ARROW_VK_MAP:
+        try:
+            import ctypes
+            user32 = ctypes.windll.user32
+            vk = _ARROW_VK_MAP[direction]
+            scan_code = user32.MapVirtualKeyW(vk, 0)
+            KEYEVENTF_EXTENDEDKEY = 0x0001
+            KEYEVENTF_KEYUP = 0x0002
+            user32.keybd_event(vk, scan_code, KEYEVENTF_EXTENDEDKEY, 0)
+            time.sleep(0.025)
+            user32.keybd_event(vk, scan_code, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, 0)
+            return
+        except Exception:
+            pass
+
+    try:
+        pyautogui.keyDown(direction)
+        time.sleep(0.025)
+        pyautogui.keyUp(direction)
+    except Exception:
+        pass
+
 
 def safe_pyautogui_move(x: float, y: float) -> None:
     try:
@@ -1031,10 +1183,6 @@ class CameraManager:
 
     @staticmethod
     def _warm_up_and_verify(cap: cv2.VideoCapture, timeout_sec: float = 2.2, required_frames: int = 2) -> bool:
-        """
-        Mantém a câmera ativa até o sensor físico acordar (LED acender e estabilizar)
-        e entregar pelo menos `required_frames` consecutivos válidos.
-        """
         deadline = time.perf_counter() + timeout_sec
         consecutive_valid = 0
         while time.perf_counter() < deadline:
@@ -1062,12 +1210,10 @@ class CameraManager:
                 cap.release()
                 continue
 
-            # 1. Acorda a câmera na resolução nativa antes de alterar propriedades
             if not self._warm_up_and_verify(cap, timeout_sec=2.2, required_frames=2):
                 cap.release()
                 continue
 
-            # 2. Tenta habilitar baixa latência e 1280x720; se o driver engasgar, mantém nativo
             cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
             cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
             cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
@@ -1208,6 +1354,26 @@ class GhostWindow:
             cv2.namedWindow(self.window_name, cv2.WINDOW_NORMAL)
             return False
 
+    def yield_focus_to_background(self) -> None:
+        """Se a janela fantasma estiver com foco do teclado, passa o foco para o app atras dela."""
+        if not self.hwnd or not self.user32:
+            return
+        try:
+            if self.user32.GetForegroundWindow() != self.hwnd:
+                return
+            GW_HWNDNEXT = 2
+            curr = self.user32.GetWindow(self.hwnd, GW_HWNDNEXT)
+            for _ in range(40):
+                if not curr:
+                    break
+                if self.user32.IsWindowVisible(curr):
+                    if self.user32.GetWindowTextLengthW(curr) > 0:
+                        self.user32.SetForegroundWindow(curr)
+                        break
+                curr = self.user32.GetWindow(curr, GW_HWNDNEXT)
+        except Exception:
+            pass
+
     def set_interactive(self, interactive: bool) -> None:
         self.interactive = interactive
         if not self.hwnd or not self.user32:
@@ -1229,6 +1395,8 @@ class GhostWindow:
             self.user32.SetLayeredWindowAttributes(self.hwnd, 0, alpha, 2)
             if interactive:
                 self.user32.SetForegroundWindow(self.hwnd)
+            else:
+                self.yield_focus_to_background()
         except Exception:
             pass
 
@@ -1349,12 +1517,13 @@ def draw_pinch_ring(frame: Frame, cx: int, cy: int, progress: float) -> None:
 # MAIN
 # ============================================================
 
-def reset_all_runtime_state(swipe_detectors, gesture_machines, pinch_controllers,
+def reset_all_runtime_state(arrow_detectors, gesture_machines, pinch_controllers,
                             landmark_filters, finger_states,
                             point_trails, prev_wrists, last_hand_seen, zoom_controller,
-                            scroll_anchors, scroll_px, alt_tab_state) -> None:
-    for sd in swipe_detectors:
-        sd.reset()
+                            scroll_anchors, scroll_px, alt_tab_state, arrow_feedback_until) -> None:
+    for ad in arrow_detectors:
+        ad.reset()
+        ad.cooldown_until = 0.0
     for gm in gesture_machines:
         gm.reset()
     for pc in pinch_controllers:
@@ -1371,9 +1540,10 @@ def reset_all_runtime_state(swipe_detectors, gesture_machines, pinch_controllers
         scroll_anchors[1][i] = None
         scroll_px[0][i] = None
         scroll_px[1][i] = None
+        arrow_feedback_until[i] = ("", 0.0)
     zoom_controller.stop()
     alt_tab_state["active"] = False
-    alt_tab_state["anchor_x"] = None
+    alt_tab_state["anchor_dist"] = None
     safe_pyautogui_key_up('alt')
     safe_pyautogui_mouse_up()
 
@@ -1411,10 +1581,10 @@ def main() -> None:
         min_tracking_confidence=0.55
     )
 
-    swipe_detectors = [SafeSwipeDetector(), SafeSwipeDetector()]
+    arrow_detectors = [AlignedPalmArrowDetector(), AlignedPalmArrowDetector()]
     gesture_machines = [
-        SafeGestureStateMachine(enter_ms=50.0, switch_ms=110.0, unknown_hold_ms=220.0),
-        SafeGestureStateMachine(enter_ms=50.0, switch_ms=110.0, unknown_hold_ms=220.0),
+        SafeGestureStateMachine(enter_ms=45.0, switch_ms=105.0, unknown_hold_ms=240.0),
+        SafeGestureStateMachine(enter_ms=45.0, switch_ms=105.0, unknown_hold_ms=240.0),
     ]
     pinch_controllers = [PinchActionController(), PinchActionController()]
     landmark_filters = [
@@ -1433,6 +1603,7 @@ def main() -> None:
     point_trails: List[deque] = [deque(maxlen=30), deque(maxlen=30)]
     prev_wrists: List[Optional[Tuple[float, float]]] = [None, None]
     last_hand_seen: List[float] = [0.0, 0.0]
+    arrow_feedback_until: List[Tuple[str, float]] = [("", 0.0), ("", 0.0)]
     hand_occlusion_grace_sec = 0.16
 
     zoom_controller = SafeDualPinchZoom()
@@ -1442,7 +1613,7 @@ def main() -> None:
     plocX, plocY = 0.0, 0.0
     clocX, clocY = 0.0, 0.0
 
-    alt_tab_state = {"active": False, "anchor_x": None}
+    alt_tab_state = {"active": False, "anchor_dist": None}
     alt_tab_cooldown = 0.0
 
     frame_count = 0
@@ -1454,13 +1625,13 @@ def main() -> None:
 
     def switch_camera_action(target_cam: int) -> None:
         if cam_manager.switch_to_camera(target_cam):
-            reset_all_runtime_state(swipe_detectors, gesture_machines,
+            reset_all_runtime_state(arrow_detectors, gesture_machines,
                                     pinch_controllers, landmark_filters, finger_states,
                                     point_trails, prev_wrists,
                                     last_hand_seen, zoom_controller,
                                     (scroll_anchor_x, scroll_anchor_y),
                                     (scroll_start_x_px, scroll_start_y_px),
-                                    alt_tab_state)
+                                    alt_tab_state, arrow_feedback_until)
             toast.show(f"Camera {target_cam} ativa")
             if CONFIG["camera"] != target_cam:
                 CONFIG["camera"] = target_cam
@@ -1469,13 +1640,13 @@ def main() -> None:
 
     def enter_calibration_action() -> None:
         nonlocal calibration_mode
-        reset_all_runtime_state(swipe_detectors, gesture_machines,
+        reset_all_runtime_state(arrow_detectors, gesture_machines,
                                 pinch_controllers, landmark_filters, finger_states,
                                 point_trails, prev_wrists,
                                 last_hand_seen, zoom_controller,
                                 (scroll_anchor_x, scroll_anchor_y),
                                 (scroll_start_x_px, scroll_start_y_px),
-                                alt_tab_state)
+                                alt_tab_state, arrow_feedback_until)
         calibrator.sync_from_config()
         calibration_mode = True
         ghost_window.set_interactive(True)
@@ -1653,7 +1824,7 @@ def main() -> None:
                         landmark_filters[i].reset()
 
                 # ------------------------------------------------
-                # LOOP POR MÃO
+                # LOOP POR MÃO (CLASSIFICAÇÃO, CURSOR, CLIQUE E SETAS)
                 # ------------------------------------------------
                 for i in range(2):
                     hand = assigned_hands[i]
@@ -1661,6 +1832,7 @@ def main() -> None:
                         if (now - last_hand_seen[i]) > hand_occlusion_grace_sec:
                             pinch_progress[i] = 0.0
                             point_trails[i].clear()
+                            arrow_detectors[i].reset()
                             scroll_anchor_x[i] = None
                             scroll_anchor_y[i] = None
                             scroll_start_x_px[i] = None
@@ -1683,20 +1855,36 @@ def main() -> None:
                         current_state in ("PINCH", "PINCH_CLICK") or pinch_controllers[i].dragging
                     )
 
-                    index_tip = hand[8]
-                    swipe = None
-                    if not is_pinching_or_dragging:
-                        swipe = swipe_detectors[i].update(index_tip.x, index_tip.y, now)
-                    else:
-                        swipe_detectors[i].reset()
-
-                    if swipe:
-                        detected_gesture = swipe
-                    else:
-                        detected_gesture = classify_gesture_with_hysteresis(hand, finger_states[i], current_state)
-
+                    detected_gesture = classify_gesture_with_hysteresis(hand, finger_states[i], current_state)
                     active_gesture, events = gesture_machines[i].update(detected_gesture, now)
                     active_gestures[i] = active_gesture
+
+                    # ---- setas do teclado via palma fechada (OPEN_ALIGNED) ----
+                    other_is_fist = (
+                        (assigned_hands[1 - i] is not None or (now - last_hand_seen[1 - i]) <= hand_occlusion_grace_sec)
+                        and active_gestures[1 - i] == "FIST"
+                    )
+                    if active_gesture == "OPEN_ALIGNED" and not is_pinching_or_dragging and not other_is_fist:
+                        palm_x = (hand[0].x + hand[9].x) * 0.5
+                        palm_y = (hand[0].y + hand[9].y) * 0.5
+                        px_palm, py_palm = int(palm_x * frame_w), int(palm_y * frame_h)
+                        cv2.circle(frame, (px_palm, py_palm), 9, (0, 230, 180), 2, cv2.LINE_AA)
+
+                        hand_scale = get_perspective_safe_hand_scale(hand)
+                        arrow_key = arrow_detectors[i].update(palm_x, palm_y, hand_scale, now)
+                        if arrow_key is not None:
+                            safe_press_arrow_key(arrow_key, ghost_window)
+                            labels = {
+                                "left": "SETA ESQUERDA",
+                                "right": "SETA DIREITA",
+                                "up": "SETA CIMA",
+                                "down": "SETA BAIXO",
+                            }
+                            label = labels[arrow_key]
+                            toast.show(label, seconds=0.9)
+                            arrow_feedback_until[i] = (label, now + 0.55)
+                    else:
+                        arrow_detectors[i].notify_inactive(now)
 
                     # ---- pinch clássico (click + drag) e pinch_click (apenas click, sem drag) ----
                     for event in events:
@@ -1783,8 +1971,24 @@ def main() -> None:
                         ry = int(hand[4].y * frame_h)
                         draw_pinch_ring(frame, rx, ry, pinch_progress[i])
 
-                    # ---- scroll com punho (joystick clássico com âncora fixa) ----
-                    if active_gesture == "FIST":
+                # ------------------------------------------------
+                # SCROLL COM DUAS MÃOS (1 MÃO EM FIST + OUTRA EM PALMA ABERTA)
+                # ------------------------------------------------
+                for i in range(2):
+                    other = 1 - i
+                    other_present = (
+                        assigned_hands[other] is not None
+                        or (now - last_hand_seen[other]) <= hand_occlusion_grace_sec
+                    )
+                    can_joystick_scroll = (
+                        assigned_hands[i] is not None
+                        and active_gestures[i] == "FIST"
+                        and other_present
+                        and active_gestures[other] == "OPEN_SPREAD"
+                    )
+
+                    if can_joystick_scroll:
+                        hand = assigned_hands[i]
                         wrist_x = hand[0].x
                         wrist_y = hand[0].y
                         wx = int(wrist_x * frame_w)
@@ -1815,7 +2019,7 @@ def main() -> None:
                                     scroll_amount_x = int((abs(delta_x) - deadzone_norm) * speed)
                                 elif delta_x > deadzone_norm:
                                     scroll_amount_x = int(-(abs(delta_x) - deadzone_norm) * speed)
-                                if i == 0 and scroll_amount_x != 0:
+                                if scroll_amount_x != 0:
                                     safe_pyautogui_hscroll(scroll_amount_x)
                             else:
                                 draw_x = cx
@@ -1825,7 +2029,7 @@ def main() -> None:
                                     scroll_amount_y = int((abs(delta_y) - deadzone_norm) * speed)
                                 elif delta_y > deadzone_norm:
                                     scroll_amount_y = int(-(abs(delta_y) - deadzone_norm) * speed)
-                                if i == 0 and scroll_amount_y != 0:
+                                if scroll_amount_y != 0:
                                     safe_pyautogui_scroll(scroll_amount_y)
                             thumb_color = (50, 255, 50)
                             line_thick = 3
@@ -1838,7 +2042,7 @@ def main() -> None:
                         cv2.circle(frame, (cx, cy), 4, (200, 200, 200), -1)
                         cv2.line(frame, (cx, cy), (draw_x, draw_y), thumb_color, line_thick, cv2.LINE_AA)
                         cv2.circle(frame, (draw_x, draw_y), 10, thumb_color, -1, cv2.LINE_AA)
-                    else:
+                    elif assigned_hands[i] is not None or (now - last_hand_seen[i]) > hand_occlusion_grace_sec:
                         scroll_anchor_x[i] = None
                         scroll_anchor_y[i] = None
                         scroll_start_x_px[i] = None
@@ -1850,12 +2054,20 @@ def main() -> None:
                 for i in range(2):
                     if assigned_hands[i] is not None and len(assigned_hands[i]) > 0:
                         hand = assigned_hands[i]
-                        if active_gestures[i] == "PINCH_CLICK":
+                        fb_label, fb_until = arrow_feedback_until[i]
+                        if fb_label and now < fb_until:
+                            gesture_text = fb_label
+                        elif active_gestures[i] == "PINCH_CLICK":
                             gesture_text = "PINCH (CLICK)"
                         elif active_gestures[i] == "POINT_TWO":
                             gesture_text = "POINT (2F)"
+                        elif active_gestures[i] == "OPEN_ALIGNED":
+                            gesture_text = "PALMA (FECHADA)"
+                        elif active_gestures[i] == "OPEN_SPREAD":
+                            gesture_text = "OPEN (ABERTA)"
                         else:
                             gesture_text = active_gestures[i]
+
                         wx = int(hand[0].x * frame_w)
                         wy = int(hand[0].y * frame_h)
                         text_x = wx + 30
@@ -1869,35 +2081,63 @@ def main() -> None:
                         cv2.putText(frame, gesture_text, (text_x, text_y - 2), cv2.FONT_HERSHEY_SIMPLEX, 0.6, text_color, 2)
 
                 # ------------------------------------------------
-                # GESTOS COM DUAS MÃOS
+                # GESTOS COM DUAS MÃOS (ALT+TAB POR DISTÂNCIA E ZOOM)
                 # ------------------------------------------------
                 if (assigned_hands[0] is not None and assigned_hands[1] is not None and
                         len(assigned_hands[0]) >= 21 and len(assigned_hands[1]) >= 21):
 
-                    if active_gestures[0] == "OPEN" and active_gestures[1] == "OPEN":
-                        current_x = assigned_hands[0][0].x
+                    if active_gestures[0] == "OPEN_SPREAD" and active_gestures[1] == "OPEN_SPREAD":
+                        p0_x = (assigned_hands[0][0].x + assigned_hands[0][9].x) * 0.5
+                        p0_y = (assigned_hands[0][0].y + assigned_hands[0][9].y) * 0.5
+                        p1_x = (assigned_hands[1][0].x + assigned_hands[1][9].x) * 0.5
+                        p1_y = (assigned_hands[1][0].y + assigned_hands[1][9].y) * 0.5
+
+                        avg_scale = max(
+                            (get_perspective_safe_hand_scale(assigned_hands[0])
+                             + get_perspective_safe_hand_scale(assigned_hands[1])) * 0.5,
+                            1e-4
+                        )
+                        current_dist = math.hypot(p0_x - p1_x, p0_y - p1_y) / avg_scale
+
+                        p0_px = (int(p0_x * frame_w), int(p0_y * frame_h))
+                        p1_px = (int(p1_x * frame_w), int(p1_y * frame_h))
+                        mid_px = ((p0_px[0] + p1_px[0]) // 2, (p0_px[1] + p1_px[1]) // 2)
+                        cv2.line(frame, p0_px, p1_px, (0, 220, 255), 2, cv2.LINE_AA)
+
                         if not alt_tab_state["active"]:
                             alt_tab_state["active"] = True
                             safe_pyautogui_key_down('alt')
-                            alt_tab_state["anchor_x"] = current_x
+                            alt_tab_state["anchor_dist"] = current_dist
                             safe_pyautogui_press('tab')
-                            alt_tab_cooldown = now + 0.4
+                            alt_tab_cooldown = now + 0.40
+                            alt_tab_label = "ALT+TAB"
                         else:
-                            if now > alt_tab_cooldown and alt_tab_state["anchor_x"] is not None:
-                                dx = current_x - alt_tab_state["anchor_x"]
-                                if dx > 0.08:
+                            alt_tab_label = "ALT+TAB"
+                            if now > alt_tab_cooldown and alt_tab_state["anchor_dist"] is not None:
+                                d_dist = current_dist - alt_tab_state["anchor_dist"]
+                                step_threshold = 0.42
+                                if d_dist > step_threshold:
                                     safe_pyautogui_press('tab')
-                                    alt_tab_state["anchor_x"] = current_x
-                                    alt_tab_cooldown = now + 0.3
-                                elif dx < -0.08:
+                                    alt_tab_state["anchor_dist"] = current_dist
+                                    alt_tab_cooldown = now + 0.28
+                                    alt_tab_label = "TAB >>"
+                                elif d_dist < -step_threshold:
                                     safe_pyautogui_hotkey('shift', 'tab')
-                                    alt_tab_state["anchor_x"] = current_x
-                                    alt_tab_cooldown = now + 0.3
+                                    alt_tab_state["anchor_dist"] = current_dist
+                                    alt_tab_cooldown = now + 0.28
+                                    alt_tab_label = "<< SHIFT+TAB"
+
+                        (tw, th), _ = cv2.getTextSize(alt_tab_label, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
+                        bx = mid_px[0] - tw // 2
+                        by = mid_px[1] - 14
+                        cv2.rectangle(frame, (bx - 6, by - th - 6), (bx + tw + 6, by + 6), (0, 0, 0), -1)
+                        cv2.rectangle(frame, (bx - 6, by - th - 6), (bx + tw + 6, by + 6), (0, 220, 255), 1)
+                        cv2.putText(frame, alt_tab_label, (bx, by), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
                     else:
                         if alt_tab_state["active"]:
                             alt_tab_state["active"] = False
                             safe_pyautogui_key_up('alt')
-                            alt_tab_state["anchor_x"] = None
+                            alt_tab_state["anchor_dist"] = None
 
                     if (active_gestures[0] in ("PINCH", "PINCH_CLICK") and
                             active_gestures[1] in ("PINCH", "PINCH_CLICK")):
@@ -1934,7 +2174,7 @@ def main() -> None:
                     if alt_tab_state["active"]:
                         alt_tab_state["active"] = False
                         safe_pyautogui_key_up('alt')
-                        alt_tab_state["anchor_x"] = None
+                        alt_tab_state["anchor_dist"] = None
 
                 # ------------------------------------------------
                 # VISUAIS
